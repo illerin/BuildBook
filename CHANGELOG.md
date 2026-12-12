@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0-test.18 - 2026-12-12
+
+Changes since test-v0.4.0-test.17.
+
+### Changes
+
+- Harden host secrets and split feature modules
+- Keep host access secrets out of workspace
+
 ## 0.4.0-test.17 - 2026-12-11
 
 Changes since test-v0.4.0-test.16.

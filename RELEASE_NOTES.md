@@ -1,9 +1,9 @@
-# BuildBook 0.4.0-test.17 Test Release
+# BuildBook 0.4.0-test.18 Test Release
 
-Changes since test-v0.4.0-test.16.
+Changes since test-v0.4.0-test.17.
 
 ## Changes
 
-- Harden LAN server and refactor project tabs
-- Harden LAN sync and imports
+- Harden host secrets and split feature modules
+- Keep host access secrets out of workspace
 
