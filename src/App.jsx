@@ -407,6 +407,8 @@ export default function App() {
       stopLanServer().catch(() => {});
       return;
     }
+    // Only the desktop app runs the server and owns its access settings.
+    if (!window.__TAURI_INTERNALS__) return;
     const lan = state.lanServer || {};
     const webAuth = state.webAuth || DEFAULT_WEB_AUTH;
     const hostMode = syncConfig?.mode === 'host';

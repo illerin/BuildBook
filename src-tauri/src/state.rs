@@ -156,7 +156,7 @@ pub(crate) fn restore_state_backup(app: tauri::AppHandle, file_name: String) -> 
     serde_json::from_str::<serde_json::Value>(&contents)
         .map_err(|error| format!("State backup is not valid JSON: {error}"))?;
     backup_existing_state(&path);
-    write_app_state(app, contents, None).map(|_| ())
+    write_app_state(app, contents, None, None).map(|_| ())
 }
 
 #[derive(serde::Serialize)]
@@ -164,6 +164,33 @@ pub(crate) fn restore_state_backup(app: tauri::AppHandle, file_name: String) -> 
 pub(crate) struct AppStateEnvelope {
     contents: Option<String>,
     revision: String,
+    /// The host-only secrets for this computer's own window to merge back in.
+    /// Absent on a sync client, whose document is a mirror of its host's.
+    host_secrets: Option<crate::host_secrets::HostSecrets>,
+}
+
+/// A sync client's saved document mirrors its host and is left as received.
+fn keeps_host_secrets(app: &tauri::AppHandle) -> bool {
+    !crate::load_sync_config(app).is_ok_and(|config| config.mode == "client")
+}
+
+/// Moves any secrets still inside the saved document (written by an older
+/// version) into the host-only file.
+pub(crate) fn migrate_host_secrets(app: &tauri::AppHandle) -> Result<(), String> {
+    if !keeps_host_secrets(app) {
+        return Ok(());
+    }
+    let _guard = state_write_lock()
+        .lock()
+        .map_err(|_| "Could not lock BuildBook state.".to_string())?;
+    let Some(contents) = read_app_state(app.clone())? else {
+        return Ok(());
+    };
+    if crate::host_secrets::strip_for_disk(&crate::host_secrets::file(app)?, &contents)?.is_some() {
+        // Writing goes through the same cleaning step.
+        write_app_state_inner(app, &contents)?;
+    }
+    Ok(())
 }
 
 type RevisionStamp = (std::time::SystemTime, u64);
@@ -210,12 +237,25 @@ fn current_state_revision(app: &tauri::AppHandle) -> Result<String, String> {
 /// Runs off the main thread so loading does not freeze the window.
 #[tauri::command(async)]
 pub(crate) fn read_app_state_envelope(app: tauri::AppHandle) -> Result<AppStateEnvelope, String> {
+    static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !MIGRATED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        migrate_host_secrets(&app)?;
+    }
     let contents = read_app_state(app.clone())?;
     let revision = match contents {
         Some(_) => current_state_revision(&app).unwrap_or_default(),
         None => String::new(),
     };
-    Ok(AppStateEnvelope { contents, revision })
+    let host_secrets = if keeps_host_secrets(&app) {
+        Some(crate::host_secrets::load(&crate::host_secrets::file(&app)?))
+    } else {
+        None
+    };
+    Ok(AppStateEnvelope {
+        contents,
+        revision,
+        host_secrets,
+    })
 }
 
 #[tauri::command]
@@ -247,7 +287,15 @@ pub(crate) fn state_write_lock() -> &'static Mutex<()> {
 }
 
 pub(crate) fn write_app_state_inner(app: &tauri::AppHandle, contents: &str) -> Result<(), String> {
-    validate_state_contents(contents)?;
+    // Every save of the document passes through here, so this is where a host
+    // guarantees that the file never holds its login secrets.
+    let cleaned = if keeps_host_secrets(app) {
+        crate::host_secrets::strip_for_disk(&crate::host_secrets::file(app)?, contents)?
+    } else {
+        validate_state_contents(contents)?;
+        None
+    };
+    let contents = cleaned.as_deref().unwrap_or(contents);
     let path = state_file_path(app)?;
     backup_existing_state(&path);
     let temp_path = path.with_extension("json.tmp");
@@ -287,6 +335,7 @@ pub(crate) fn write_app_state(
     app: tauri::AppHandle,
     contents: String,
     base_revision: Option<String>,
+    host_secrets: Option<crate::host_secrets::HostSecrets>,
 ) -> Result<String, String> {
     let _guard = state_write_lock()
         .lock()
@@ -304,8 +353,14 @@ pub(crate) fn write_app_state(
         let previous = read_app_state(app.clone())?.unwrap_or_else(|| "{}".to_string());
         crate::remote_paths::record_local_write(&app, &previous, &contents);
     }
+    // This computer's own window is the one place secrets may be changed.
+    if let Some(secrets) = host_secrets.as_ref().filter(|_| keeps_host_secrets(&app)) {
+        crate::host_secrets::store(&crate::host_secrets::file(&app)?, secrets, true)?;
+    }
     write_app_state_inner(&app, &contents)?;
-    let revision = crate::state_revision(&contents)?;
+    // The revision is that of the file as saved, which never holds secrets.
+    let saved = read_app_state(app.clone())?.unwrap_or_default();
+    let revision = crate::state_revision(&saved)?;
     remember_state_revision(&state_file_path(&app)?, &revision);
     Ok(revision)
 }

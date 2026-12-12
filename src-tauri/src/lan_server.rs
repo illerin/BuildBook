@@ -818,6 +818,12 @@ fn upgrade_legacy_password(
         let _guard = state_write_lock()
             .lock()
             .map_err(|_| "Could not lock BuildBook state.".to_string())?;
+        let secrets_file = host_secrets::file(app)?;
+        let stored = host_secrets::load(&secrets_file);
+        // Another change to the password since the server started wins.
+        if stored.password_hash != auth.password_hash {
+            return Err("Password changed meanwhile.".to_string());
+        }
         let contents = read_app_state(app.clone())?.ok_or("No saved state.")?;
         let mut state = serde_json::from_str::<serde_json::Value>(&contents)
             .map_err(|error| error.to_string())?;
@@ -825,18 +831,26 @@ fn upgrade_legacy_password(
             .get_mut("webAuth")
             .and_then(|value| value.as_object_mut())
             .ok_or("No web login settings.")?;
-        // Another change to the password since the server started wins.
-        if web_auth.get("passwordHash").and_then(|value| value.as_str())
-            != Some(auth.password_hash.as_str())
-        {
-            return Err("Password changed meanwhile.".to_string());
-        }
-        web_auth.insert("passwordSalt".into(), upgraded.password_salt.clone().into());
-        web_auth.insert("passwordHash".into(), upgraded.password_hash.clone().into());
+        // The hash and salt live in the host-only file; how they were made is
+        // not secret and stays with the settings.
         web_auth.insert("passwordAlgorithm".into(), PASSWORD_ALGORITHM.into());
         web_auth.insert("passwordIterations".into(), PASSWORD_ITERATIONS.into());
         let next = serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?;
-        write_app_state_inner(app, &next)
+        host_secrets::store(
+            &secrets_file,
+            &host_secrets::HostSecrets {
+                password_salt: upgraded.password_salt.clone(),
+                password_hash: upgraded.password_hash.clone(),
+                ..Default::default()
+            },
+            true,
+        )?;
+        if let Err(error) = write_app_state_inner(app, &next) {
+            // Keep the stored hash and its recorded algorithm in step.
+            let _ = host_secrets::store(&secrets_file, &stored, true);
+            return Err(error);
+        }
+        Ok(())
     })();
     if saved.is_err() {
         return auth;
@@ -1437,7 +1451,14 @@ fn handle_lan_sync_state_route(
             );
             return true;
         }
-        let next_contents = match serde_json::to_string_pretty(&request.contents) {
+        // A paired computer syncs the workspace, not the host's own login and
+        // LAN settings.
+        let mut next_state = request.contents;
+        host_secrets::keep_host_settings(
+            &serde_json::from_str(&current_contents).unwrap_or(serde_json::Value::Null),
+            &mut next_state,
+        );
+        let next_contents = match serde_json::to_string_pretty(&next_state) {
             Ok(contents) => contents,
             Err(error) => {
                 send_response(
@@ -1466,7 +1487,7 @@ fn handle_lan_sync_state_route(
         }
         let envelope = SyncStateEnvelope {
             revision: state_revision(&next_contents).unwrap_or_default(),
-            contents: request.contents,
+            contents: next_state,
         };
         let response = serde_json::to_vec(&envelope).unwrap_or_default();
         send_response(
@@ -1543,6 +1564,8 @@ fn handle_lan_state_route(
             {
                 return Ok(Err(STATE_CHANGED_MESSAGE.to_string()));
             }
+            // A browser edits the workspace, never who may reach the host.
+            let contents = host_secrets::keep_host_settings_text(&current, contents)?;
             remote_paths::record_network_write(
                 app,
                 &current,
@@ -1957,6 +1980,8 @@ fn start_lan_server(
         return Err("LAN access code is missing.".to_string());
     }
     load_revoked_sessions(&app);
+    // Nothing is served until the saved document is free of login secrets.
+    state::migrate_host_secrets(&app)?;
     let web_auth = web_auth.unwrap_or_default();
     if web_auth.enabled
         && (web_auth.password_hash.is_empty()
@@ -1968,13 +1993,14 @@ fn start_lan_server(
     let mut guard = lan_mutex()
         .lock()
         .map_err(|_| "Could not lock LAN server state.".to_string())?;
-    if let Some(server) = guard.as_ref() {
-        if server.port == port
-            && server.token == token
-            && server.require_token == require_token
-            && server.web_auth == web_auth
-            && server.browser_enabled == browser_enabled
-        {
+    if let Some(server) = guard.as_mut() {
+        if server.port == port {
+            // Access settings are read from here on every request, so a change
+            // applies to the running server without dropping its connections.
+            server.token = token;
+            server.require_token = require_token;
+            server.web_auth = web_auth;
+            server.browser_enabled = browser_enabled;
             return Ok(LanServerInfo {
                 running: true,
                 url: server.url.clone(),

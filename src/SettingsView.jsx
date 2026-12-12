@@ -536,7 +536,7 @@ export default function Settings({ state, updateState, activeSection = 'workspac
         const desiredPort = hostMode ? BUILDBOOK_SYNC_PORT : (state.lanServer?.port || 8787);
         const browserEnabled = !hostMode || state.lanServer?.enabled === true;
         const requireToken = hostMode && !state.lanServer?.enabled ? true : state.lanServer?.requireToken !== false;
-        if ((state.lanServer?.enabled || hostMode) && requireToken && !state.lanServer?.token) {
+        if (!networkControlledByHost && (state.lanServer?.enabled || hostMode) && requireToken && !state.lanServer?.token) {
           updateLanServer({ token: crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}` });
           return;
         }
@@ -1192,7 +1192,7 @@ export default function Settings({ state, updateState, activeSection = 'workspac
                   disabled={state.lanServer?.enabled || syncHostMode}
                 />
               </label>
-              <button className="secondary" onClick={regenerateLanToken} disabled={lanBusy || state.lanServer?.enabled}>
+              <button className="secondary" onClick={regenerateLanToken} disabled={lanBusy}>
                 Regenerate Access Code
               </button>
             </div>
@@ -1201,7 +1201,6 @@ export default function Settings({ state, updateState, activeSection = 'workspac
                 type="checkbox"
                 checked={state.lanServer?.requireToken !== false}
                 onChange={(event) => updateLanServer({ requireToken: event.target.checked })}
-                disabled={state.lanServer?.enabled}
               />
               Require access token
             </label>
@@ -1294,7 +1293,7 @@ export default function Settings({ state, updateState, activeSection = 'workspac
           </div>
         )}
         <p className="settings-note">
-          Password status: {state.webAuth?.passwordHash ? 'set' : 'not set'}. Local desktop use never requires this login. Local IP and localhost access are always allowed.
+          Password status: {state.webAuth?.passwordHash || (networkControlledByHost && state.webAuth?.passwordSet) ? 'set' : 'not set'}. Local desktop use never requires this login. Local IP and localhost access are always allowed.
         </p>
         {webAuthNotice && <p className="success-text">{webAuthNotice}</p>}
         {webAuthError && <p className="error-text">{webAuthError}</p>}

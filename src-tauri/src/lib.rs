@@ -13,6 +13,7 @@ use tauri::{
 };
 
 mod file_access;
+mod host_secrets;
 mod lan;
 mod remote_paths;
 mod state;

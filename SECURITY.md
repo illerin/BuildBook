@@ -28,3 +28,12 @@ Known limits:
 - BuildBook is not a multi-user internet service.
 - Reverse proxy authentication or VPN access is still recommended for any access outside the LAN.
 - If you suspect a security issue, report it through the GitHub repository issue tracker or security advisory feature if enabled.
+
+## Login secrets
+
+The web login password hash, the session signing secret and the LAN access code
+are stored in `buildbook-host-secrets.json` in the app data folder, not in the
+workspace data that browsers and paired computers download. Only the desktop
+app on the host can read or change them, and a browser or paired computer
+cannot change the web login or LAN access settings. Full backups made from the
+host still include the password hash, so treat backup files as private.

@@ -201,6 +201,14 @@ contents are:
 - `buildbook-device.json`: device and sync configuration
 - `buildbook-sync-base.json`: client merge base
 - `buildbook-sync-conflict.json`: conflict host snapshot
+- `buildbook-host-secrets.json`: the web login password hash and salt, the
+  session signing secret, and the LAN access code. On a host these are never in
+  `buildbook-state.json`: `write_app_state_inner` moves any it finds here, the
+  desktop window receives and returns them beside the state
+  (`read_app_state_envelope`, `write_app_state`), and no network route serves
+  or accepts them. Network writes also cannot change `webAuth` or `lanServer`
+  at all (`host_secrets::keep_host_settings`). A sync client is exempt; its
+  state file mirrors its host.
 - `buildbook-remote-paths.json`: paths added to the state by browsers or paired
   devices (untrusted on this computer)
 - `buildbook-revoked-sessions.json`: web sessions ended by logout, until they

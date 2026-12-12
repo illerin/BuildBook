@@ -57,6 +57,36 @@ async function responseErrorMessage(response, fallback) {
   return text ? text.slice(0, 220) : fallback;
 }
 
+// Login and access secrets are kept by the desktop app in a host-only file,
+// not in the saved workspace. This window gets them alongside the workspace
+// and hands them back the same way; browsers and paired computers never do.
+const WEB_AUTH_SECRET_KEYS = ['passwordSalt', 'passwordHash', 'sessionSecret'];
+
+export function withHostSecrets(state, secrets) {
+  if (!secrets || !state || typeof state !== 'object') return state;
+  const webAuth = { ...(state.webAuth || {}) };
+  WEB_AUTH_SECRET_KEYS.forEach((key) => {
+    if (secrets[key]) webAuth[key] = secrets[key];
+  });
+  const lanServer = { ...(state.lanServer || {}) };
+  if (secrets.lanToken) lanServer.token = secrets.lanToken;
+  return { ...state, webAuth, lanServer };
+}
+
+export function withoutHostSecrets(state) {
+  const webAuth = { ...(state.webAuth || {}) };
+  const secrets = { lanToken: state.lanServer?.token || '' };
+  WEB_AUTH_SECRET_KEYS.forEach((key) => {
+    secrets[key] = webAuth[key] || '';
+    webAuth[key] = '';
+  });
+  webAuth.passwordSet = Boolean(secrets.passwordHash);
+  return {
+    state: { ...state, webAuth, lanServer: { ...(state.lanServer || {}), token: '' } },
+    secrets,
+  };
+}
+
 export async function loadAppState() {
   if (isTauri()) {
     const config = await invoke('read_sync_config');
@@ -74,8 +104,7 @@ export async function loadAppState() {
       pending: false,
       message: config.mode === 'host' ? 'Hosting BuildBook data.' : 'Using local BuildBook data.',
     });
-    if (!contents) return normalizeState(DEFAULT_STATE);
-    return normalizeState(JSON.parse(contents));
+    return normalizeState(withHostSecrets(contents ? JSON.parse(contents) : DEFAULT_STATE, envelope.hostSecrets));
   }
 
   if (isLanWebClient()) {
@@ -146,9 +175,11 @@ export async function saveAppState(state, { force = false } = {}) {
       }
       return normalized;
     }
+    const { state: saved, secrets } = withoutHostSecrets(normalized);
     knownRevision = await invoke('write_app_state', {
-      contents,
+      contents: JSON.stringify(saved, null, 2),
       baseRevision: force ? null : knownRevision || null,
+      hostSecrets: secrets,
     }) || '';
     publishSyncStatus({
       status: config.mode === 'host' ? 'host' : 'local',

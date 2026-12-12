@@ -29,6 +29,7 @@ pub(crate) fn path_matches_or_is_under(path: &std::path::Path, root: &std::path:
 pub(crate) fn app_private_path_blocked(app: &tauri::AppHandle, target: &std::path::Path) -> bool {
     let sensitive_files = [
         crate::remote_paths::remote_paths_file(app),
+        crate::host_secrets::file(app),
         crate::state_file_path(app),
         crate::sync_config_path(app),
         crate::sync_base_path(app),
