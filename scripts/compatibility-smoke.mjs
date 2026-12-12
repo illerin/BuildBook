@@ -35,9 +35,16 @@ if (missing.length) {
   process.exit(1);
 }
 
+// The fixture checks need the standards repo checked out beside this one. It is
+// a reference now, not a gate, and is absent on the release build machine, so
+// its absence skips those checks unless they are explicitly required.
 if (!existsSync(standardsRoot)) {
-  console.error(`Compatibility smoke check failed. Standards repo not found: ${standardsRoot}`);
-  process.exit(1);
+  if (process.env.BUILDBOOK_STANDARDS_REQUIRED === '1') {
+    console.error(`Compatibility smoke check failed. Standards repo not found: ${standardsRoot}`);
+    process.exit(1);
+  }
+  console.log('Compatibility smoke check passed (format markers only; standards repo not present, fixture checks skipped).');
+  process.exit(0);
 }
 
 const {

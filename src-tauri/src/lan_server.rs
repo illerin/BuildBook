@@ -65,13 +65,12 @@ fn host_without_port(headers: &str) -> String {
 }
 
 thread_local! {
-    /// TCP peer of the request this worker thread is serving.
+    /// TCP peer of the request this handler thread is serving.
     static REQUEST_PEER: std::cell::Cell<Option<IpAddr>> = const { std::cell::Cell::new(None) };
 }
 
-fn set_request_peer(stream: &TcpStream) {
-    let peer = stream.peer_addr().ok().map(|address| address.ip());
-    REQUEST_PEER.with(|cell| cell.set(peer));
+fn set_request_peer(peer: IpAddr) {
+    REQUEST_PEER.with(|cell| cell.set(Some(peer)));
 }
 
 fn ip_is_local_or_private(ip: IpAddr) -> bool {
@@ -213,12 +212,18 @@ fn method_requires_csrf_header(method: &str) -> bool {
     !matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
-fn session_signature(auth: &WebAuthConfig, expires: u64) -> String {
+fn session_signature(auth: &WebAuthConfig, expires: u64, session_id: &str) -> String {
     use hmac::{Hmac, Mac};
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(auth.session_secret.as_bytes()) else {
         return String::new();
     };
-    mac.update(format!("{}\0{}\0{}", auth.username, auth.password_hash, expires).as_bytes());
+    mac.update(
+        format!(
+            "{}\0{}\0{}\0{}",
+            auth.username, auth.password_hash, expires, session_id
+        )
+        .as_bytes(),
+    );
     hex_encode(&mac.finalize().into_bytes())
 }
 
@@ -235,16 +240,71 @@ fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
     auth.scope == "all" || !request_is_local_or_private(headers)
 }
 
-fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
+/// The session cookie is `expires.session_id.signature`. Returns the id and
+/// expiry of a cookie that is correctly signed and not expired.
+fn signed_web_session(auth: &WebAuthConfig, headers: &str) -> Option<(String, u64)> {
     let value = cookie_value(headers, "buildbook_session");
-    let Some((expires_text, signature)) = value.split_once('.') else {
-        return false;
+    let mut parts = value.splitn(3, '.');
+    let expires = parts.next()?.parse::<u64>().ok()?;
+    let session_id = parts.next()?;
+    let signature = parts.next()?;
+    let expected = session_signature(auth, expires, session_id);
+    (expires > now_seconds()
+        && !session_id.is_empty()
+        && !expected.is_empty()
+        && secure_eq(signature, &expected))
+    .then(|| (session_id.to_string(), expires))
+}
+
+fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
+    signed_web_session(auth, headers).is_some_and(|(session_id, _)| !session_is_revoked(&session_id))
+}
+
+/// Sessions ended by logout, by id, until they would have expired anyway. Kept
+/// on disk so a logged-out cookie stays dead after BuildBook restarts.
+static REVOKED_SESSIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static REVOKED_SESSIONS_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn revoked_sessions() -> &'static Mutex<HashMap<String, u64>> {
+    REVOKED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_revoked_sessions(app: &tauri::AppHandle) {
+    let Ok(file) = sync_config_path(app).map(|path| path.with_file_name("buildbook-revoked-sessions.json"))
+    else {
+        return;
     };
-    let Ok(expires) = expires_text.parse::<u64>() else {
-        return false;
+    if REVOKED_SESSIONS_FILE.set(file.clone()).is_err() {
+        return;
+    }
+    let saved = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<HashMap<String, u64>>(&contents).ok())
+        .unwrap_or_default();
+    if let Ok(mut sessions) = revoked_sessions().lock() {
+        sessions.extend(saved);
+    }
+}
+
+fn session_is_revoked(session_id: &str) -> bool {
+    revoked_sessions()
+        .lock()
+        .map(|sessions| sessions.contains_key(session_id))
+        .unwrap_or(true)
+}
+
+fn revoke_session(session_id: String, expires: u64) {
+    let Ok(mut sessions) = revoked_sessions().lock() else {
+        return;
     };
-    let expected = session_signature(auth, expires);
-    expires > now_seconds() && !expected.is_empty() && secure_eq(signature, &expected)
+    let now = now_seconds();
+    sessions.retain(|_, expires| *expires > now);
+    sessions.insert(session_id, expires);
+    if let Some(file) = REVOKED_SESSIONS_FILE.get() {
+        if let Ok(contents) = serde_json::to_string(&*sessions) {
+            let _ = std::fs::write(file, contents);
+        }
+    }
 }
 
 const ACCESS_COOKIE: &str = "buildbook_access";
@@ -262,7 +322,9 @@ fn request_token_matches(path: &str, headers: &str, expected: &str) -> bool {
     .any(|candidate| !candidate.is_empty() && secure_eq(candidate, expected))
 }
 
-fn request_auth_error(method: &str, path: &str, headers: &str) -> Option<&'static str> {
+/// Rule for a person using the browser app: access code, web login, and the
+/// app header on any change.
+fn browser_access_error(method: &str, path: &str, headers: &str) -> Option<&'static str> {
     let (expected, require_token, web_auth) = lan_mutex()
         .lock()
         .ok()
@@ -307,11 +369,8 @@ fn web_login_attempts() -> &'static Mutex<HashMap<String, WebLoginAttempt>> {
     WEB_LOGIN_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn login_source(stream: &TcpStream) -> String {
-    stream
-        .peer_addr()
-        .map(|address| address.ip().to_string())
-        .unwrap_or_else(|_| "unknown".to_string())
+fn login_source(stream: &LanStream) -> String {
+    stream.peer_ip().to_string()
 }
 
 fn web_login_locked(source: &str) -> bool {
@@ -353,7 +412,8 @@ fn clear_web_login_failures(source: &str) {
     }
 }
 
-fn paired_device_auth_error(
+/// Rule for a paired device: its id and token must match an approved device.
+fn paired_device_error(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
@@ -390,41 +450,79 @@ fn paired_device_auth_error(
     Some("BuildBook paired device is not approved.")
 }
 
-fn request_sync_auth_error(
-    app: &tauri::AppHandle,
-    path: &str,
-    headers: &str,
-) -> Option<&'static str> {
-    if paired_device_auth_error(app, path, headers).is_none() {
-        return None;
-    }
-    let config = load_sync_config(app).unwrap_or_default();
-    if config.paired_devices.iter().any(|device| !device.revoked) {
-        return Some("BuildBook paired device is not approved.");
-    }
-    request_token_error(path, headers)
+/// Who a route is for. Every route names one of these and calls
+/// `require_access`; the rules for each live in one place below.
+#[derive(Clone, Copy)]
+enum Access {
+    /// Anyone holding the access code, when one is required. No login.
+    AccessCode,
+    /// A person using the browser app.
+    Browser,
+    /// A paired device. Until the first device is paired, the access code.
+    SyncDevice,
+    /// A paired device, or a person using the browser app.
+    DeviceOrBrowser,
 }
 
-fn request_file_auth_error(
+fn request_names_a_device(path: &str, headers: &str) -> bool {
+    !query_value(path, "deviceToken").trim().is_empty()
+        || !header_value(headers, "X-BuildBook-Device-Token")
+            .trim()
+            .is_empty()
+}
+
+fn access_error(
     app: &tauri::AppHandle,
+    access: Access,
     method: &str,
     path: &str,
     headers: &str,
 ) -> Option<&'static str> {
-    if !query_value(path, "deviceToken").trim().is_empty()
-        || !header_value(headers, "X-BuildBook-Device-Token")
-            .trim()
-            .is_empty()
-    {
-        return paired_device_auth_error(app, path, headers);
+    match access {
+        Access::AccessCode => access_code_error(path, headers),
+        Access::Browser => browser_access_error(method, path, headers),
+        Access::SyncDevice => {
+            paired_device_error(app, path, headers)?;
+            let config = load_sync_config(app).unwrap_or_default();
+            if config.paired_devices.iter().any(|device| !device.revoked) {
+                return Some("BuildBook paired device is not approved.");
+            }
+            access_code_error(path, headers)
+        }
+        // A request that presents device credentials is judged on those alone.
+        Access::DeviceOrBrowser if request_names_a_device(path, headers) => {
+            paired_device_error(app, path, headers)
+        }
+        Access::DeviceOrBrowser => browser_access_error(method, path, headers),
     }
-    if paired_device_auth_error(app, path, headers).is_none() {
-        return None;
-    }
-    request_auth_error(method, path, headers)
 }
 
-fn request_token_error(path: &str, headers: &str) -> Option<&'static str> {
+/// Checks the caller against the route's access class and answers 401 if it
+/// fails. Returns whether the route may go on.
+fn require_access(
+    app: &tauri::AppHandle,
+    access: Access,
+    method: &str,
+    path: &str,
+    headers: &str,
+    stream: &mut LanStream,
+) -> bool {
+    match access_error(app, access, method, path, headers) {
+        None => true,
+        Some(error) => {
+            send_response(
+                stream,
+                "401 Unauthorized",
+                "text/plain; charset=utf-8",
+                error.as_bytes(),
+            );
+            false
+        }
+    }
+}
+
+/// Rule for the access code alone.
+fn access_code_error(path: &str, headers: &str) -> Option<&'static str> {
     let (expected, require_token) = lan_mutex()
         .lock()
         .ok()
@@ -650,7 +748,7 @@ fn current_web_auth() -> WebAuthConfig {
         .unwrap_or_default()
 }
 
-fn send_web_auth_status(stream: &mut TcpStream, headers: &str) {
+fn send_web_auth_status(stream: &mut LanStream, headers: &str) {
     let auth = current_web_auth();
     let status = WebAuthStatus {
         login_enabled: auth.enabled,
@@ -690,7 +788,74 @@ fn send_web_auth_status(stream: &mut TcpStream, headers: &str) {
     );
 }
 
-fn handle_web_login(stream: &mut TcpStream, body: &[u8], headers: &str, source: &str) {
+const PASSWORD_ALGORITHM: &str = "pbkdf2-sha256";
+const PASSWORD_ITERATIONS: u32 = 210_000;
+
+/// The same settings with the password stored under the current algorithm.
+fn rehashed_web_auth(auth: &WebAuthConfig, password: &str) -> WebAuthConfig {
+    let mut upgraded = auth.clone();
+    upgraded.password_salt = generated_secret("web-password-salt")[..32].to_string();
+    upgraded.password_algorithm = Some(PASSWORD_ALGORITHM.to_string());
+    upgraded.password_iterations = Some(PASSWORD_ITERATIONS);
+    upgraded.password_hash = password_hash(password, &upgraded);
+    upgraded
+}
+
+/// A password saved by an old version is stored as one unsalted-strength
+/// SHA-256 pass. The first correct login is the only moment the password is
+/// known, so it is re-stored then under the current algorithm. Returns the
+/// settings now in force (unchanged if the upgrade could not be saved).
+fn upgrade_legacy_password(
+    app: &tauri::AppHandle,
+    auth: WebAuthConfig,
+    password: &str,
+) -> WebAuthConfig {
+    if auth.password_algorithm.as_deref() == Some(PASSWORD_ALGORITHM) {
+        return auth;
+    }
+    let upgraded = rehashed_web_auth(&auth, password);
+    let saved = (|| -> Result<(), String> {
+        let _guard = state_write_lock()
+            .lock()
+            .map_err(|_| "Could not lock BuildBook state.".to_string())?;
+        let contents = read_app_state(app.clone())?.ok_or("No saved state.")?;
+        let mut state = serde_json::from_str::<serde_json::Value>(&contents)
+            .map_err(|error| error.to_string())?;
+        let web_auth = state
+            .get_mut("webAuth")
+            .and_then(|value| value.as_object_mut())
+            .ok_or("No web login settings.")?;
+        // Another change to the password since the server started wins.
+        if web_auth.get("passwordHash").and_then(|value| value.as_str())
+            != Some(auth.password_hash.as_str())
+        {
+            return Err("Password changed meanwhile.".to_string());
+        }
+        web_auth.insert("passwordSalt".into(), upgraded.password_salt.clone().into());
+        web_auth.insert("passwordHash".into(), upgraded.password_hash.clone().into());
+        web_auth.insert("passwordAlgorithm".into(), PASSWORD_ALGORITHM.into());
+        web_auth.insert("passwordIterations".into(), PASSWORD_ITERATIONS.into());
+        let next = serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?;
+        write_app_state_inner(app, &next)
+    })();
+    if saved.is_err() {
+        return auth;
+    }
+    if let Ok(mut guard) = lan_mutex().lock() {
+        if let Some(server) = guard.as_mut() {
+            server.web_auth = upgraded.clone();
+        }
+    }
+    upgraded
+}
+
+fn handle_web_login(
+    app: &tauri::AppHandle,
+    stream: &mut LanStream,
+    body: &[u8],
+    headers: &str,
+    source: &str,
+) {
     let auth = current_web_auth();
     if !web_auth_requires_login(&auth, headers) {
         send_response(
@@ -753,10 +918,15 @@ fn handle_web_login(stream: &mut TcpStream, body: &[u8], headers: &str, source: 
         return;
     }
     clear_web_login_failures(source);
+    let auth = upgrade_legacy_password(app, auth, &request.password);
     let remember_days = auth.remember_days.unwrap_or(30).clamp(1, 365) as u64;
     let max_age = remember_days * 24 * 60 * 60;
     let expires = now_seconds() + max_age;
-    let value = format!("{}.{}", expires, session_signature(&auth, expires));
+    let session_id = generated_secret("web-session")[..32].to_string();
+    let value = format!(
+        "{expires}.{session_id}.{}",
+        session_signature(&auth, expires, &session_id)
+    );
     let secure = if request_is_https(headers) {
         "; Secure"
     } else {
@@ -772,7 +942,12 @@ fn handle_web_login(stream: &mut TcpStream, body: &[u8], headers: &str, source: 
     );
 }
 
-fn handle_web_logout(stream: &mut TcpStream) {
+fn handle_web_logout(stream: &mut LanStream, headers: &str) {
+    // Only a validly signed cookie is recorded, so the list cannot be filled
+    // with made-up ids.
+    if let Some((session_id, expires)) = signed_web_session(&current_web_auth(), headers) {
+        revoke_session(session_id, expires);
+    }
     send_response_with_headers(
         stream,
         "200 OK",
@@ -790,12 +965,8 @@ fn current_lan_url() -> String {
         .unwrap_or_default()
 }
 
-fn request_body_or_bad_request(
-    stream: &mut TcpStream,
-    initial: &[u8],
-    headers: &str,
-) -> Option<Vec<u8>> {
-    match request_body(stream, initial, headers) {
+fn request_body_or_bad_request(stream: &mut LanStream) -> Option<Vec<u8>> {
+    match request_body(stream) {
         Ok(body) => Some(body),
         Err(error) => {
             send_response(
@@ -809,11 +980,15 @@ fn request_body_or_bad_request(
     }
 }
 
+/// Body limits for callers that have not proved access yet.
+const UNAUTHENTICATED_BODY_LIMIT_BYTES: usize = 64 * 1024;
+const UNAUTHENTICATED_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn handle_lan_info_routes(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if route_matches(path, "/api/discovery") {
         let host_config = load_sync_config(app).unwrap_or_default();
@@ -833,13 +1008,7 @@ fn handle_lan_info_routes(
     }
 
     if route_matches(path, "/api/host-info") {
-        if let Some(error) = request_token_error(path, headers) {
-            send_response(
-                stream,
-                "401 Unauthorized",
-                "text/plain; charset=utf-8",
-                error.as_bytes(),
-            );
+        if !require_access(app, Access::AccessCode, "", path, headers, stream) {
             return true;
         }
         let body = serde_json::to_vec(&host_info(app, current_lan_url()))
@@ -857,11 +1026,11 @@ fn handle_lan_info_routes(
 }
 
 fn handle_web_session_routes(
+    app: &tauri::AppHandle,
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if route_matches(path, "/api/login") {
         if method == "POST" {
@@ -874,11 +1043,12 @@ fn handle_web_session_routes(
                 );
                 return true;
             }
-            let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+            stream.limit_body(UNAUTHENTICATED_BODY_LIMIT_BYTES, UNAUTHENTICATED_BODY_TIMEOUT);
+            let Some(body) = request_body_or_bad_request(stream) else {
                 return true;
             };
             let source = login_source(stream);
-            handle_web_login(stream, &body, headers, &source);
+            handle_web_login(app, stream, &body, headers, &source);
             return true;
         }
         return false;
@@ -895,7 +1065,7 @@ fn handle_web_session_routes(
                 );
                 return true;
             }
-            handle_web_logout(stream);
+            handle_web_logout(stream, headers);
             return true;
         }
     }
@@ -907,9 +1077,7 @@ fn handle_lan_sync_pair_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
-    headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/sync/pair") {
         return false;
@@ -919,7 +1087,8 @@ fn handle_lan_sync_pair_route(
         return true;
     }
     // Read the body before taking the lock so a slow sender cannot hold it.
-    let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+    stream.limit_body(UNAUTHENTICATED_BODY_LIMIT_BYTES, UNAUTHENTICATED_BODY_TIMEOUT);
+    let Some(body) = request_body_or_bad_request(stream) else {
         return true;
     };
     let _guard = sync_config_lock().lock().ok();
@@ -934,7 +1103,11 @@ fn handle_lan_sync_pair_route(
         return true;
     }
     let now = now_seconds();
-    if host_config.pairing_locked_until > now {
+    // Wrong guesses lock out the computer that made them, so one device on the
+    // network cannot cancel a pairing someone else is in the middle of. The
+    // code itself is withdrawn only after many failures from several sources.
+    let pairing_source = format!("pair:{}", login_source(stream));
+    if host_config.pairing_locked_until > now || web_login_locked(&pairing_source) {
         send_response(stream, "429 Too Many Requests", "text/plain; charset=utf-8", b"Pairing is temporarily locked after too many failed attempts. Generate a new code or wait 5 minutes.");
         return true;
     }
@@ -954,8 +1127,9 @@ fn handle_lan_sync_pair_route(
         || host_config.pairing_code_expires_at < now_seconds()
         || !secure_eq(request.pairing_code.trim(), &host_config.pairing_code)
     {
+        record_web_login_failure(&pairing_source);
         host_config.pairing_failed_attempts = host_config.pairing_failed_attempts.saturating_add(1);
-        if host_config.pairing_failed_attempts >= 5 {
+        if host_config.pairing_failed_attempts >= PAIRING_CODE_FAILURE_LIMIT {
             host_config.pairing_locked_until = now_seconds() + 5 * 60;
             host_config.pairing_code.clear();
             host_config.pairing_code_expires_at = 0;
@@ -979,6 +1153,7 @@ fn handle_lan_sync_pair_route(
         );
         return true;
     }
+    clear_web_login_failures(&pairing_source);
     let device_token = generated_secret("device-token");
     let now = now_seconds();
     host_config.pairing_code.clear();
@@ -1024,7 +1199,7 @@ fn handle_lan_sync_pair_route(
     true
 }
 
-fn send_method_not_allowed(stream: &mut TcpStream) {
+fn send_method_not_allowed(stream: &mut LanStream) {
     send_response(
         stream,
         "405 Method Not Allowed",
@@ -1038,19 +1213,12 @@ fn handle_lan_sync_checkout_route(
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/sync/checkout") {
         return false;
     }
-    if let Some(error) = request_sync_auth_error(app, path, headers) {
-        send_response(
-            stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            error.as_bytes(),
-        );
+    if !require_access(app, Access::SyncDevice, "", path, headers, stream) {
         return true;
     }
     let host_config = load_sync_config(app).unwrap_or_default();
@@ -1067,7 +1235,7 @@ fn handle_lan_sync_checkout_route(
         send_method_not_allowed(stream);
         return true;
     }
-    let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+    let Some(body) = request_body_or_bad_request(stream) else {
         return true;
     };
     match serde_json::from_slice::<FileCheckoutRequest>(&body)
@@ -1096,15 +1264,9 @@ fn ensure_host_sync_route(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
-    if let Some(error) = request_sync_auth_error(app, path, headers) {
-        send_response(
-            stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            error.as_bytes(),
-        );
+    if !require_access(app, Access::SyncDevice, "", path, headers, stream) {
         return false;
     }
     let host_config = load_sync_config(app).unwrap_or_default();
@@ -1125,7 +1287,7 @@ fn handle_lan_sync_revision_route(
     method: &str,
     path: &str,
     headers: &str,
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/sync/revision") {
         return false;
@@ -1168,8 +1330,7 @@ fn handle_lan_sync_state_route(
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/sync/state") {
         return false;
@@ -1211,7 +1372,7 @@ fn handle_lan_sync_state_route(
         return true;
     }
     if method == "POST" {
-        let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        let Some(body) = request_body_or_bad_request(stream) else {
             return true;
         };
         let request = match serde_json::from_slice::<SyncStateWriteRequest>(&body) {
@@ -1323,19 +1484,12 @@ fn handle_lan_state_route(
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/state") {
         return false;
     }
-    if let Some(error) = request_auth_error(method, path, headers) {
-        send_response(
-            stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            error.as_bytes(),
-        );
+    if !require_access(app, Access::Browser, method, path, headers, stream) {
         return true;
     }
     if method == "GET" {
@@ -1360,7 +1514,7 @@ fn handle_lan_state_route(
         return true;
     }
     if method == "POST" {
-        let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        let Some(body) = request_body_or_bad_request(stream) else {
             return true;
         };
         let contents = match String::from_utf8(body) {
@@ -1430,19 +1584,12 @@ fn handle_lan_file_route(
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/files") {
         return false;
     }
-    if let Some(error) = request_file_auth_error(app, method, path, headers) {
-        send_response(
-            stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            error.as_bytes(),
-        );
+    if !require_access(app, Access::DeviceOrBrowser, method, path, headers, stream) {
         return true;
     }
     if method == "GET" {
@@ -1468,7 +1615,7 @@ fn handle_lan_file_route(
         return true;
     }
     if method == "POST" {
-        let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        let Some(body) = request_body_or_bad_request(stream) else {
             return true;
         };
         let name = query_value(path, "name");
@@ -1492,7 +1639,7 @@ fn handle_lan_file_route(
         return true;
     }
     if method == "PUT" {
-        let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        let Some(body) = request_body_or_bad_request(stream) else {
             return true;
         };
         let file_path = query_value(path, "path");
@@ -1524,7 +1671,7 @@ fn handle_lan_file_route(
         return true;
     }
     if method == "DELETE" {
-        let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        let Some(body) = request_body_or_bad_request(stream) else {
             return true;
         };
         let paths = match serde_json::from_slice::<Vec<String>>(&body) {
@@ -1565,18 +1712,12 @@ fn handle_lan_download_url_route(
     method: &str,
     path: &str,
     headers: &str,
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if !route_matches(path, "/api/download-url") {
         return false;
     }
-    if let Some(error) = request_file_auth_error(app, method, path, headers) {
-        send_response(
-            stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            error.as_bytes(),
-        );
+    if !require_access(app, Access::DeviceOrBrowser, method, path, headers, stream) {
         return true;
     }
     if method == "POST" {
@@ -1611,21 +1752,14 @@ fn handle_lan_storage_routes(
     method: &str,
     path: &str,
     headers: &str,
-    initial: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut LanStream,
 ) -> bool {
     if route_matches(path, "/api/storage-scan") {
-        if let Some(error) = request_auth_error(method, path, headers) {
-            send_response(
-                stream,
-                "401 Unauthorized",
-                "text/plain; charset=utf-8",
-                error.as_bytes(),
-            );
+        if !require_access(app, Access::Browser, method, path, headers, stream) {
             return true;
         }
         if method == "POST" {
-            let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+            let Some(body) = request_body_or_bad_request(stream) else {
                 return true;
             };
             match serde_json::from_slice::<StorageScanRequest>(&body)
@@ -1655,13 +1789,7 @@ fn handle_lan_storage_routes(
     }
 
     if route_matches(path, "/api/reset-storage") {
-        if let Some(error) = request_auth_error(method, path, headers) {
-            send_response(
-                stream,
-                "401 Unauthorized",
-                "text/plain; charset=utf-8",
-                error.as_bytes(),
-            );
+        if !require_access(app, Access::Browser, method, path, headers, stream) {
             return true;
         }
         if method == "POST" {
@@ -1688,7 +1816,7 @@ fn handle_lan_storage_routes(
     false
 }
 
-fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut TcpStream) {
+fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut LanStream) {
     let browser_enabled = lan_mutex()
         .lock()
         .ok()
@@ -1750,64 +1878,18 @@ fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut Tcp
     }
 }
 
-const REQUEST_HEADER_LIMIT_BYTES: usize = 64 * 1024;
-const REQUEST_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Reads until the end of the headers, however the client split them across
-/// packets, within one overall deadline so a trickling client cannot hold a
-/// worker. Any body bytes that arrived with the headers stay in the buffer.
-fn read_request_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let started = std::time::Instant::now();
-    let mut buffer = Vec::with_capacity(8 * 1024);
-    let mut chunk = vec![0; 16 * 1024];
-    loop {
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-            return Some(buffer);
-        }
-        let remaining = REQUEST_HEADER_DEADLINE.checked_sub(started.elapsed())?;
-        if buffer.len() >= REQUEST_HEADER_LIMIT_BYTES || remaining.is_zero() {
-            return None;
-        }
-        let _ = stream.set_read_timeout(Some(remaining));
-        match stream.read(&mut chunk) {
-            Ok(0) => return None,
-            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-}
-
-fn serve_lan_request(app: tauri::AppHandle, mut stream: TcpStream) {
-    set_request_peer(&stream);
-    let Some(buffer) = read_request_head(&mut stream) else {
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-    let request = String::from_utf8_lossy(&buffer);
-    let mut lines = request.lines();
-    let Some(first_line) = lines.next() else {
-        return;
-    };
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        send_response(
-            &mut stream,
-            "400 Bad Request",
-            "text/plain; charset=utf-8",
-            b"Bad request",
-        );
-        return;
-    }
-    let method = parts[0];
-    let path = parts[1];
-
-    let headers = request.split("\r\n\r\n").next().unwrap_or("");
+fn serve_lan_request(
+    app: &tauri::AppHandle,
+    method: &str,
+    path: &str,
+    headers: &str,
+    stream: &mut LanStream,
+) {
+    set_request_peer(stream.peer_ip());
 
     if !host_is_allowed(&current_web_auth(), headers) {
         send_response(
-            &mut stream,
+            stream,
             "403 Forbidden",
             "text/plain; charset=utf-8",
             b"BuildBook host is not allowed.",
@@ -1815,50 +1897,51 @@ fn serve_lan_request(app: tauri::AppHandle, mut stream: TcpStream) {
         return;
     }
 
-    if handle_lan_info_routes(&app, path, headers, &mut stream) {
+    if handle_lan_info_routes(app, path, headers, stream) {
         return;
     }
 
-    if handle_lan_sync_pair_route(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_sync_pair_route(app, method, path, stream) {
         return;
     }
 
-    if handle_lan_sync_checkout_route(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_sync_checkout_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_sync_revision_route(&app, method, path, headers, &mut stream) {
+    if handle_lan_sync_revision_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_sync_state_route(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_sync_state_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_web_session_routes(method, path, headers, &buffer, &mut stream) {
+    if handle_web_session_routes(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_state_route(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_state_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_file_route(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_file_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_download_url_route(&app, method, path, headers, &mut stream) {
+    if handle_lan_download_url_route(app, method, path, headers, stream) {
         return;
     }
 
-    if handle_lan_storage_routes(&app, method, path, headers, &buffer, &mut stream) {
+    if handle_lan_storage_routes(app, method, path, headers, stream) {
         return;
     }
 
-    serve_lan_static_request(&app, path, &mut stream);
+    serve_lan_static_request(app, path, stream);
 }
 
-const LAN_WORKER_THREADS: usize = 24;
+/// Wrong pairing codes, from any mix of sources, before the code is withdrawn.
+const PAIRING_CODE_FAILURE_LIMIT: u32 = 30;
 const STATE_CHANGED_MESSAGE: &str = "BuildBook data was changed somewhere else since this page loaded it. Reload to get the latest data, then make the change again.";
 
 #[tauri::command]
@@ -1873,6 +1956,7 @@ fn start_lan_server(
     if require_token && token.trim().is_empty() {
         return Err("LAN access code is missing.".to_string());
     }
+    load_revoked_sessions(&app);
     let web_auth = web_auth.unwrap_or_default();
     if web_auth.enabled
         && (web_auth.password_hash.is_empty()
@@ -1922,47 +2006,12 @@ fn start_lan_server(
     let discovery_app = app.clone();
     let url = format!("http://{}:{}/", local_lan_ip(), port);
     let discovery_url = url.clone();
-    let (connection_sender, connection_receiver) = std::sync::mpsc::sync_channel::<TcpStream>(32);
-    let connection_receiver = Arc::new(Mutex::new(connection_receiver));
-    for _ in 0..LAN_WORKER_THREADS {
-        let receiver = connection_receiver.clone();
-        let worker_stop = stop.clone();
-        let worker_app = app.clone();
-        std::thread::spawn(move || {
-            while !worker_stop.load(Ordering::Relaxed) {
-                let received = receiver
-                    .lock()
-                    .ok()
-                    .and_then(|receiver| receiver.recv_timeout(std::time::Duration::from_millis(250)).ok());
-                let Some(stream) = received else {
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                serve_lan_request(worker_app.clone(), stream);
-            }
-        });
-    }
+    let server_app = app.clone();
+    let handler: lan::LanHandler = Arc::new(move |method, path, headers, stream| {
+        serve_lan_request(&server_app, method, path, headers, stream)
+    });
     let thread = std::thread::spawn(move || {
-        while !stop_thread.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    match connection_sender.try_send(stream) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(mut stream)) => send_response(
-                            &mut stream,
-                            "503 Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            b"BuildBook is busy. Try again shortly.",
-                        ),
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(80))
-                }
-                Err(_) => break,
-            }
-        }
+        lan::run_server(listener, stop_thread, lan::ServerLimits::default(), handler)
     });
 
     let discovery_thread = UdpSocket::bind(("0.0.0.0", port)).ok().map(|socket| {
@@ -2015,7 +2064,6 @@ fn stop_lan_server() -> Result<LanServerInfo, String> {
         .map_err(|_| "Could not lock LAN server state.".to_string())?;
     if let Some(mut server) = guard.take() {
         server.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", server.port));
         if let Some(thread) = server.thread.take() {
             let _ = thread.join();
         }
@@ -2119,12 +2167,207 @@ mod lan_server_tests {
         let config = auth("all");
         let expires = now_seconds() + 60;
         let good = format!(
-            "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.{}",
-            session_signature(&config, expires)
+            "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-a.{}",
+            session_signature(&config, expires, "id-a")
         );
-        let forged = format!("GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.deadbeef");
+        let forged =
+            format!("GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-a.deadbeef");
+        // A signature made for one session id does not validate another.
+        let swapped = format!(
+            "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-b.{}",
+            session_signature(&config, expires, "id-a")
+        );
+        assert!(!request_has_web_session(&config, &swapped));
         assert!(request_has_web_session(&config, &good));
         assert!(!request_has_web_session(&config, &forged));
+    }
+
+    /// Installs a running-server configuration for one test. Tests that use
+    /// it share the global server slot, so they run one at a time.
+    fn with_server(
+        require_token: bool,
+        web_auth: WebAuthConfig,
+        peer: &str,
+        check: impl FnOnce(),
+    ) {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *lan_mutex().lock().unwrap() = Some(LanServerHandle {
+            port: 8787,
+            url: "http://192.168.1.20:8787/".to_string(),
+            token: "correct-token".to_string(),
+            require_token,
+            web_auth,
+            browser_enabled: true,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            discovery_thread: None,
+        });
+        with_peer(peer, check);
+        *lan_mutex().lock().unwrap() = None;
+    }
+
+    fn request(lines: &[&str]) -> String {
+        let mut headers = vec!["GET / HTTP/1.1", "Host: 192.168.1.20:8787"];
+        headers.extend_from_slice(lines);
+        headers.join("\r\n")
+    }
+
+    #[test]
+    fn access_code_is_accepted_from_header_cookie_or_link_only_when_correct() {
+        with_server(true, WebAuthConfig::default(), "192.168.1.50", || {
+            let none = request(&[]);
+            assert!(browser_access_error("GET", "/api/state", &none).is_some());
+            assert!(access_code_error("/api/host-info", &none).is_some());
+
+            let header = request(&["X-BuildBook-Token: correct-token"]);
+            assert!(browser_access_error("GET", "/api/state", &header).is_none());
+            assert!(access_code_error("/api/host-info", &header).is_none());
+
+            let cookie = request(&["Cookie: other=1; buildbook_access=correct-token"]);
+            assert!(browser_access_error("GET", "/api/files?path=x", &cookie).is_none());
+
+            assert!(browser_access_error("GET", "/api/state?access=correct-token", &none).is_none());
+
+            let wrong = request(&["X-BuildBook-Token: correct-toke"]);
+            assert!(browser_access_error("GET", "/api/state", &wrong).is_some());
+            assert!(browser_access_error("GET", "/api/state?access=", &none).is_some());
+        });
+    }
+
+    #[test]
+    fn changes_need_the_app_header_even_when_access_is_open() {
+        with_server(false, WebAuthConfig::default(), "192.168.1.50", || {
+            // What another website could make the browser send on its own.
+            let cross_site = request(&["Content-Type: text/plain"]);
+            assert!(browser_access_error("GET", "/api/state", &cross_site).is_none());
+            for method in ["POST", "PUT", "DELETE"] {
+                assert!(browser_access_error(method, "/api/state", &cross_site).is_some());
+            }
+            let from_app = request(&["X-BuildBook-Request: 1"]);
+            assert!(browser_access_error("POST", "/api/state", &from_app).is_none());
+        });
+    }
+
+    #[test]
+    fn access_cookie_alone_cannot_make_changes() {
+        with_server(true, WebAuthConfig::default(), "192.168.1.50", || {
+            let cookie_only = request(&["Cookie: buildbook_access=correct-token"]);
+            assert!(browser_access_error("POST", "/api/state", &cookie_only).is_some());
+            let with_header =
+                request(&["Cookie: buildbook_access=correct-token", "X-BuildBook-Request: 1"]);
+            assert!(browser_access_error("POST", "/api/state", &with_header).is_none());
+        });
+    }
+
+    #[test]
+    fn web_login_is_enforced_on_top_of_the_access_code() {
+        let config = auth("all");
+        let expires = now_seconds() + 60;
+        let session = format!(
+            "Cookie: buildbook_session={expires}.id-login.{}",
+            session_signature(&config, expires, "id-login")
+        );
+        let expired = format!(
+            "Cookie: buildbook_session=1.id-old.{}",
+            session_signature(&config, 1, "id-old")
+        );
+        with_server(true, config, "192.168.1.50", || {
+            let token_only = request(&["X-BuildBook-Token: correct-token"]);
+            assert_eq!(
+                browser_access_error("GET", "/api/state", &token_only),
+                Some("BuildBook login is required.")
+            );
+            let logged_in = request(&["X-BuildBook-Token: correct-token", &session]);
+            assert!(browser_access_error("GET", "/api/state", &logged_in).is_none());
+            let stale = request(&["X-BuildBook-Token: correct-token", &expired]);
+            assert!(browser_access_error("GET", "/api/state", &stale).is_some());
+            // A session does not replace the access code.
+            let session_only = request(&[&session]);
+            assert!(browser_access_error("GET", "/api/state", &session_only).is_some());
+        });
+    }
+
+    #[test]
+    fn remote_visitors_must_log_in_whatever_host_they_claim() {
+        with_server(false, auth("remote"), "203.0.113.9", || {
+            let spoofed = request(&[]);
+            assert_eq!(
+                browser_access_error("GET", "/api/state", &spoofed),
+                Some("BuildBook login is required.")
+            );
+        });
+        with_server(false, auth("remote"), "192.168.1.50", || {
+            assert!(browser_access_error("GET", "/api/state", &request(&[])).is_none());
+        });
+    }
+
+    #[test]
+    fn allowed_hosts_limit_remote_visitors_only() {
+        let mut config = auth("remote");
+        config.allowed_hosts = Some("buildbook.example.com, *.trusted.test".to_string());
+        let named = |host: &str| format!("GET / HTTP/1.1\r\nHost: {host}");
+        with_server(false, config.clone(), "203.0.113.9", || {
+            assert!(host_is_allowed(&config, &named("buildbook.example.com")));
+            assert!(host_is_allowed(&config, &named("app.trusted.test:443")));
+            assert!(!host_is_allowed(&config, &named("evil.example.net")));
+            assert!(!host_is_allowed(&config, &named("192.168.1.20:8787")));
+        });
+        with_server(false, config.clone(), "192.168.1.50", || {
+            assert!(host_is_allowed(&config, &named("192.168.1.20:8787")));
+        });
+    }
+
+    #[test]
+    fn forwarded_scheme_is_believed_only_from_a_local_proxy() {
+        let headers = request(&["X-Forwarded-Proto: https"]);
+        with_peer("127.0.0.1", || assert!(request_is_https(&headers)));
+        with_peer("203.0.113.9", || assert!(!request_is_https(&headers)));
+    }
+
+    #[test]
+    fn logging_out_ends_that_session_only() {
+        let config = auth("all");
+        let expires = now_seconds() + 60;
+        let cookie = |id: &str| {
+            format!(
+                "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.{id}.{}",
+                session_signature(&config, expires, id)
+            )
+        };
+        assert!(request_has_web_session(&config, &cookie("id-phone")));
+        let (session_id, session_expires) =
+            signed_web_session(&config, &cookie("id-phone")).unwrap();
+        revoke_session(session_id, session_expires);
+        assert!(!request_has_web_session(&config, &cookie("id-phone")));
+        assert!(request_has_web_session(&config, &cookie("id-laptop")));
+    }
+
+    #[test]
+    fn old_password_hash_is_restored_under_the_current_algorithm() {
+        let mut legacy = auth("all");
+        legacy.password_algorithm = Some("sha256".to_string());
+        legacy.password_hash = password_hash("hunter2", &legacy);
+        let upgraded = rehashed_web_auth(&legacy, "hunter2");
+        assert_eq!(upgraded.password_algorithm.as_deref(), Some(PASSWORD_ALGORITHM));
+        assert_ne!(upgraded.password_hash, legacy.password_hash);
+        assert_ne!(upgraded.password_salt, legacy.password_salt);
+        // The same password still logs in, and a wrong one still does not.
+        assert_eq!(password_hash("hunter2", &upgraded), upgraded.password_hash);
+        assert_ne!(password_hash("hunter3", &upgraded), upgraded.password_hash);
+    }
+
+    #[test]
+    fn wrong_pairing_codes_lock_out_only_the_source_that_sent_them() {
+        let (noisy, quiet) = ("pair:test-noisy", "pair:test-quiet");
+        clear_web_login_failures(noisy);
+        clear_web_login_failures(quiet);
+        for _ in 0..5 {
+            record_web_login_failure(noisy);
+        }
+        assert!(web_login_locked(noisy));
+        assert!(!web_login_locked(quiet));
+        clear_web_login_failures(noisy);
     }
 
     #[test]

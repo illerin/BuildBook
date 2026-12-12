@@ -12,7 +12,7 @@ Recommended setup:
 Host sync model:
 - One computer acts as the authoritative host.
 - Paired client computers receive per-device credentials.
-- Pairing codes expire and are rate-limited after repeated bad attempts.
+- Pairing codes expire. Repeated wrong codes lock out the computer that sent them; the code itself is withdrawn after many failures.
 - Linked file paths belong to the host computer; project exports pack those files as portable local copies.
 
 How access is decided:
@@ -24,7 +24,7 @@ How access is decided:
 
 Known limits:
 - The built-in server uses plain HTTP, so the access code, login, and data can be read by anyone able to watch the network. Use a VPN or an HTTPS reverse proxy when that matters.
-- Logging out clears the session in that browser only. To end every session, change the web password.
+- Logging out ends that browser's session on the host, so a copied cookie stops working. To end every session at once, change the web password.
 - BuildBook is not a multi-user internet service.
 - Reverse proxy authentication or VPN access is still recommended for any access outside the LAN.
 - If you suspect a security issue, report it through the GitHub repository issue tracker or security advisory feature if enabled.

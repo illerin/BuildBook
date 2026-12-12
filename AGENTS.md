@@ -11,49 +11,42 @@ Before changing code:
 - Keep this file authoritative for compatibility gates and repository-specific
   agent rules.
 
-This repo is one of three coordinated repos:
-- Desktop app: C:\Users\Work\Documents\GitHub\BuildBook
-- Web app: C:\Users\Work\Documents\GitHub\BuildBook_Web
-- Compatibility standards: C:\Users\Work\Documents\GitHub\BuildBook_Compatibility_Standards
+Repository status:
+- Desktop app (this repo, actively maintained):
+  C:\Users\Work\Documents\GitHub\BuildBook
+- Web app (no longer maintained; the owner uses only the desktop app):
+  C:\Users\Work\Documents\GitHub\BuildBook_Web
+- Compatibility standards (written for desktop/web interchange; now a reference,
+  not a gate): C:\Users\Work\Documents\GitHub\BuildBook_Compatibility_Standards
 
-Compatibility authority:
-- The shared source of truth for import/export, backup/restore, portable manifest fields, capability flags, and large-file restore protocol is:
-  C:\Users\Work\Documents\GitHub\BuildBook_Compatibility_Standards
-- Do not invent or change shared compatibility behavior ad hoc in this repo.
+Compatibility policy:
+- The desktop app comes first. When staying compatible with the web app or the
+  standards repo would block a wanted feature, or would keep a security or
+  data-safety problem in place, break compatibility and make the desktop change.
+- Do not stop to update the standards repo or the web app, and do not ask for
+  permission each time. Do say so in your summary when a change breaks the
+  shared contract, so the break is a known decision and not an accident.
+- Where nothing is gained by breaking it, keep following the standards repo. It
+  is still the best description of the existing formats.
 
-Compatibility gate:
-Treat any change touching any of the following as a compatibility change:
+What must still be protected is the user's own data, independent of the web app:
+- Project exports and full backups written by earlier desktop versions must
+  still import and restore. If a change would make old files unreadable, say so
+  explicitly and ask before doing it.
+- Keep unknown fields preserved on import/export whenever possible, and do not
+  silently drop valid data. If preservation is not possible, fail explicitly.
+
+Changes that touch these areas count as format changes; check old files still
+load and mention the change in your summary:
 - project export or import
 - full backup or restore
-- buildbook-package.json
-- buildbook-backup.json
-- backup.json
-- project-manifest.json
-- project-data.json
-- portable manifest field names
-- asset archive paths
-- asset reference semantics
-- project photo, instruction, note-image, part-document, or file-history portability
-- capability flags
-- chunked/resumable restore protocol
+- buildbook-package.json, buildbook-backup.json, backup.json
+- project-manifest.json, project-data.json
+- manifest field names, asset archive paths, asset reference semantics
+- project photo, instruction, note-image, part-document, or file-history
+  portability
+- capability flags and the chunked/resumable restore protocol
 
-Required behavior:
-- Before implementing a compatibility change, first check the standards repo.
-- If the requested behavior is not already covered by the standards repo, explicitly say that the standards must be updated.
-- If a user asks for a change that would alter the shared contract, do not silently implement it as desktop-only behavior if it affects portable interchange.
-- If the standards and current app behavior conflict, surface the conflict clearly.
-- If backward compatibility would be broken, say so explicitly and ask whether the shared standard should change.
-
-Development expectations:
-- Prefer importing or copying shared compatibility constants, fixtures, and validators from the standards repo rather than duplicating logic.
-- Keep unknown forward-compatible portable fields preserved on import/export whenever possible.
-- Do not silently drop unsupported but valid portable fields.
-- If preservation is not possible, fail explicitly.
-
-When to ask explicitly:
-- A manifest field must be renamed, removed, or reinterpreted.
-- A required portable field is being added.
-- Asset layout inside export/backup zips is changing.
-- A new capability flag is needed.
-- The large-file restore protocol is changing.
-- A change would require both Desktop and Web to update in lockstep.
+`npm test` runs compatibility smoke checks against fixtures from the standards
+repo. If a deliberate format change makes one fail, update the check and the
+fixture expectation together and explain why; do not delete the check.

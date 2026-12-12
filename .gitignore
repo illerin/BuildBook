@@ -5,3 +5,26 @@ src-tauri/gen
 *.log
 .DS_Store
 DESLOPPIFY.md
+
+# Tool and editor folders
+.claude/
+.agents/
+.codex/
+.vscode/
+.idea/
+
+# Secrets and signing keys
+.env
+.env.*
+*.key
+*.key.pub
+*.pem
+*.pfx
+
+# Windows clutter
+Thumbs.db
+desktop.ini
+
+# Scratch files
+*.tmp
+*.bak

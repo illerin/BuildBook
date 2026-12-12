@@ -14,9 +14,22 @@ pub(crate) fn state_file_path(app: &tauri::AppHandle) -> Result<std::path::PathB
     Ok(dir.join("buildbook-state.json"))
 }
 
+/// Shortest gap between automatic snapshots. Saves arrive in bursts while
+/// someone types; a snapshot per save would make the three "recent" ones a few
+/// keystrokes apart and cost two file copies each time.
+const STATE_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static LAST_STATE_BACKUP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 fn backup_existing_state(path: &std::path::Path) {
     if !path.is_file() {
         return;
+    }
+    if let Ok(mut last) = LAST_STATE_BACKUP.lock() {
+        if last.is_some_and(|at| at.elapsed() < STATE_BACKUP_INTERVAL) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
     }
     let Some(dir) = path.parent() else { return };
     let backup_dir = dir.join("state-backups");
@@ -153,14 +166,55 @@ pub(crate) struct AppStateEnvelope {
     revision: String,
 }
 
+type RevisionStamp = (std::time::SystemTime, u64);
+
+/// Revision of the state file as last seen, with the file's modified time and
+/// size, so the revision is not recomputed (a full parse and hash) while the
+/// file is unchanged.
+static STATE_REVISION_CACHE: Mutex<Option<(RevisionStamp, String)>> = Mutex::new(None);
+
+fn state_file_stamp(path: &std::path::Path) -> Option<RevisionStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn remember_state_revision(path: &std::path::Path, revision: &str) {
+    if let (Some(stamp), Ok(mut cache)) = (state_file_stamp(path), STATE_REVISION_CACHE.lock()) {
+        *cache = Some((stamp, revision.to_string()));
+    }
+}
+
+/// Revision of the saved state, or an empty string when nothing is saved yet.
+fn current_state_revision(app: &tauri::AppHandle) -> Result<String, String> {
+    let path = state_file_path(app)?;
+    let Some(stamp) = state_file_stamp(&path) else {
+        return Ok(String::new());
+    };
+    if let Ok(cache) = STATE_REVISION_CACHE.lock() {
+        if let Some((cached_stamp, revision)) = cache.as_ref() {
+            if *cached_stamp == stamp {
+                return Ok(revision.clone());
+            }
+        }
+    }
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|error| format!("Could not read app state: {error}"))?;
+    let revision = crate::state_revision(&contents)?;
+    if let Ok(mut cache) = STATE_REVISION_CACHE.lock() {
+        *cache = Some((stamp, revision.clone()));
+    }
+    Ok(revision)
+}
+
 /// The saved state together with the revision a later save must build on.
-#[tauri::command]
+/// Runs off the main thread so loading does not freeze the window.
+#[tauri::command(async)]
 pub(crate) fn read_app_state_envelope(app: tauri::AppHandle) -> Result<AppStateEnvelope, String> {
-    let contents = read_app_state(app)?;
-    let revision = contents
-        .as_deref()
-        .and_then(|contents| crate::state_revision(contents).ok())
-        .unwrap_or_default();
+    let contents = read_app_state(app.clone())?;
+    let revision = match contents {
+        Some(_) => current_state_revision(&app).unwrap_or_default(),
+        None => String::new(),
+    };
     Ok(AppStateEnvelope { contents, revision })
 }
 
@@ -226,7 +280,9 @@ pub(crate) fn write_app_state_inner(app: &tauri::AppHandle, contents: &str) -> R
     ))
 }
 
-#[tauri::command]
+/// Saves run off the main thread: a save on the main thread freezes the window
+/// for as long as it takes, which is felt as stutter while typing.
+#[tauri::command(async)]
 pub(crate) fn write_app_state(
     app: tauri::AppHandle,
     contents: String,
@@ -235,16 +291,21 @@ pub(crate) fn write_app_state(
     let _guard = state_write_lock()
         .lock()
         .map_err(|_| "Could not lock BuildBook state.".to_string())?;
-    let current = read_app_state(app.clone())?;
-    if let (Some(base), Some(current)) = (base_revision.as_deref(), current.as_deref()) {
+    if let Some(base) = base_revision.as_deref().filter(|base| !base.is_empty()) {
         // Saving on top of data this window has not seen (a browser or paired
         // device changed it meanwhile) would silently erase that change.
-        if !base.is_empty() && crate::state_revision(current).is_ok_and(|revision| revision != base)
-        {
+        let current = current_state_revision(&app)?;
+        if !current.is_empty() && current != base {
             return Err("BuildBook data was changed by another device or browser. The latest data is being loaded; make the change again.".to_string());
         }
     }
-    crate::remote_paths::record_local_write(&app, current.as_deref().unwrap_or("{}"), &contents);
+    // The previous contents are only needed when remote-added paths exist.
+    if crate::remote_paths::remote_paths_file(&app).is_ok_and(|file| file.is_file()) {
+        let previous = read_app_state(app.clone())?.unwrap_or_else(|| "{}".to_string());
+        crate::remote_paths::record_local_write(&app, &previous, &contents);
+    }
     write_app_state_inner(&app, &contents)?;
-    crate::state_revision(&contents)
+    let revision = crate::state_revision(&contents)?;
+    remember_state_revision(&state_file_path(&app)?, &revision);
+    Ok(revision)
 }

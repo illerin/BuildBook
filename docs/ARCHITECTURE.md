@@ -21,19 +21,18 @@ firmware, spreadsheet, image-editing, or document-authoring applications.
 
 ## Coordinated Repositories
 
-BuildBook behavior is distributed across:
+BuildBook was designed across three repositories:
 
-- `BuildBook`: Windows desktop application
-- `BuildBook_Web`: containerized web application
-- `BuildBook_Compatibility_Standards`: portable interchange authority
+- `BuildBook`: Windows desktop application (actively maintained)
+- `BuildBook_Web`: containerized web application (no longer maintained)
+- `BuildBook_Compatibility_Standards`: description of the portable formats
 
-The standards repository is authoritative for import/export, backup/restore,
-portable manifests, asset paths, capability flags, and large-file restore
-behavior.
-
-Do not create a desktop-only portable contract. Shared manifest or portable
-asset changes must be defined in the standards repository first and may require
-coordinated desktop and web updates.
+The desktop app now comes first. The standards repository remains the best
+description of the import/export, backup/restore, manifest, and asset formats,
+but it is a reference, not a gate: a desktop feature or security fix may break
+compatibility with the web app. What must keep working is the user's own data.
+Exports and backups written by earlier desktop versions must still load. See
+`AGENTS.md` for the policy.
 
 ## Technology
 
@@ -94,7 +93,12 @@ Application shell:
 
 Feature views:
 
-- `ProjectsView.jsx`: project list and project workspace
+- `ProjectsView.jsx`: project list, project workspace shell, export dialog
+- `ProjectOverviewTab.jsx`, `ProjectInstructionsTab.jsx`, `ProjectPhotosTab.jsx`,
+  `ProjectPartsTab.jsx`, `ProjectFilesTab.jsx`: one file per project tab
+- `RichTextEditor.jsx`: the note and instruction editor
+- `projectFileHelpers.jsx`: linked-file ownership, downloads, and thumbnails
+  shared by the project list and the file tab
 - `PartsView.jsx`: parts library, categories, editor, and details
 - `ImportsView.jsx`: supplier import batches and review
 - `SearchView.jsx`: cross-workspace search
@@ -155,7 +159,8 @@ Focused Rust modules:
 - `file_access.rs`: path normalization, private-path guards, and OS opening
 - `remote_paths.rs`: records file and program paths that entered the state over
   the network, so they are not trusted on this computer
-- `lan.rs`: HTTP parsing and response helpers
+- `lan.rs`: the HTTP transport (hyper on a small tokio runtime), its limits,
+  request/response types, and query, header, and cookie helpers
 - `thumbnails.rs`: Windows shell thumbnails
 
 When adding a Tauri command:
@@ -198,6 +203,8 @@ contents are:
 - `buildbook-sync-conflict.json`: conflict host snapshot
 - `buildbook-remote-paths.json`: paths added to the state by browsers or paired
   devices (untrusted on this computer)
+- `buildbook-revoked-sessions.json`: web sessions ended by logout, until they
+  would have expired
 - `state-backups/`: recent and weekly state snapshots
 - `uploads/`: managed project and library assets
 - `working/`: editable and cached working files
@@ -242,16 +249,29 @@ another device.
 The Rust server provides the built React application and APIs for state,
 authentication, synchronization, files, downloads, storage, and status.
 
-Mutating requests require the BuildBook request header. Routes also apply the
-appropriate token, session, paired-device, host allow-list, and private-path
-checks.
+`lan.rs` owns the connection handling: hyper parses HTTP, and `ServerLimits`
+bounds header time, body time and size, open connections, and concurrent
+handlers. Route handlers in `lan_server.rs` are plain blocking functions that
+receive the method, path, headers, and a `LanStream`; they read the body only
+after checking access, and answer with `send_response`. Do not parse HTTP by
+hand or read a body before the access check; a caller without access gets the
+small limits from `LanStream::limit_body`.
+
+Mutating requests require the BuildBook request header. Every route names who
+it is for with an `Access` class (`AccessCode`, `Browser`, `SyncDevice`,
+`DeviceOrBrowser`) and calls `require_access`; the token, session, and
+paired-device rules live in `access_error`. Add a route by picking a class, not
+by writing a new check.
 
 Direct LAN access is for trusted networks, not public exposure. Read
 `SECURITY.md` before changing authentication or network behavior.
 
 ## Compatibility Rules
 
-Stop and check the standards repository before changing:
+These areas define the file formats. A change here may break compatibility with
+the unmaintained web app when there is a reason to, but must keep older desktop
+exports and backups readable. Check that, and say so in the change summary,
+before changing:
 
 - Project import/export
 - Full backup/restore
@@ -312,7 +332,7 @@ desktop synchronization.
 
 ## Where to Make Common Changes
 
-- Projects: `ProjectsView.jsx`
+- Projects: `ProjectsView.jsx` and the `Project*Tab.jsx` file for the tab
 - Parts and categories: `PartsView.jsx`, `categoryHelpers.js`
 - Imports: `ImportsView.jsx`, `supplierImport.js`
 - Settings and network UI: `SettingsView.jsx`

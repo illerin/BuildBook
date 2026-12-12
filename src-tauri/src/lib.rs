@@ -25,7 +25,7 @@ use file_access::{
 };
 use lan::{
     content_type, cookie_value, header_value, query_value, request_body, send_response,
-    send_response_with_headers,
+    send_response_with_headers, LanStream,
 };
 use state::{
     list_state_backups, read_app_state, read_app_state_envelope, restore_state_backup,

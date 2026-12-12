@@ -381,6 +381,10 @@ export default function App() {
     const finishAndExit = async () => {
       if (closing) return;
       closing = true;
+      // An editor may still be holding the last few keystrokes; leaving the
+      // field hands them over, then the save they start is waited for.
+      document.activeElement?.blur?.();
+      await new Promise((resolve) => window.setTimeout(resolve, 60));
       await saveDrainRef.current.catch(() => {});
       if (active) await exitApp();
     };
