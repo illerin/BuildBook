@@ -1,8 +1,9 @@
-# BuildBook 0.4.0-test.16 Test Release
+# BuildBook 0.4.0-test.17 Test Release
 
-Changes since test-v0.4.0-test.15.
+Changes since test-v0.4.0-test.16.
 
 ## Changes
 
-- Implement session-only API keys and progressive rendering
+- Harden LAN server and refactor project tabs
+- Harden LAN sync and imports
 

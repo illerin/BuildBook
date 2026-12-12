@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0-test.17 - 2026-12-11
+
+Changes since test-v0.4.0-test.16.
+
+### Changes
+
+- Harden LAN server and refactor project tabs
+- Harden LAN sync and imports
+
 ## 0.4.0-test.16 - 2026-07-12
 
 Changes since test-v0.4.0-test.15.
