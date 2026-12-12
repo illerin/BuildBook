@@ -1,58 +1,91 @@
 import { invoke } from '@tauri-apps/api/core';
 import { DEFAULT_STATE, normalizeState } from './data';
+import { apiHeaders, cacheSyncConfig, isLanWebClient, isTauri, lanToken as runtimeLanToken } from './runtime';
 
 const STORAGE_KEY = 'buildbook-state';
-const LAN_TOKEN_KEY = 'buildbook-lan-token';
-const APP_REQUEST_HEADER = '1';
+let lastSyncStatus = { status: 'local', pending: false, message: 'Using local BuildBook data.' };
+// Revision of the saved data this window last loaded or wrote. Sent with each
+// save so the host refuses to overwrite a change this window has not seen.
+let knownRevision = '';
+let accessCookieRequested = false;
 
-function isTauri() {
-  return Boolean(window.__TAURI_INTERNALS__);
-}
-
-function isLanWebClient() {
-  const isViteDev = ['localhost', '127.0.0.1'].includes(window.location.hostname) && window.location.port === '5173';
-  return !isTauri() && window.location.protocol.startsWith('http') && !isViteDev;
+// Image and download URLs cannot send the access-code header, so ask the host
+// once to hand the code back as an HttpOnly cookie before any are rendered.
+async function ensureAccessCookie() {
+  if (accessCookieRequested || !runtimeLanToken()) return;
+  accessCookieRequested = true;
+  try {
+    await fetch('/api/auth-status', { headers: apiHeaders() });
+  } catch {
+    accessCookieRequested = false;
+  }
 }
 
 export function isRemoteBuildBookClient() {
   return isLanWebClient();
 }
 
-export function lanToken() {
-  const access = new URLSearchParams(window.location.search).get('access');
-  if (access) {
-    localStorage.setItem(LAN_TOKEN_KEY, access);
-    const clean = `${window.location.pathname}${window.location.hash || ''}`;
-    window.history.replaceState({}, '', clean || '/');
-    return access;
-  }
-  return localStorage.getItem(LAN_TOKEN_KEY) || '';
+function publishSyncStatus(result) {
+  lastSyncStatus = {
+    status: result?.status || 'local',
+    pending: Boolean(result?.pending),
+    message: result?.message || '',
+    revision: result?.revision || '',
+  };
+  window.dispatchEvent(new CustomEvent('buildbook-sync-status', { detail: lastSyncStatus }));
 }
 
-function apiHeaders(extra = {}) {
-  const token = lanToken();
-  return {
-    ...extra,
-    'X-BuildBook-Request': APP_REQUEST_HEADER,
-    ...(token ? { 'X-BuildBook-Token': token } : {}),
-  };
+export function getLastSyncStatus() {
+  return lastSyncStatus;
+}
+
+export function lanToken() {
+  return runtimeLanToken({ persistAccess: true, cleanUrl: true });
+}
+
+async function responseErrorMessage(response, fallback) {
+  const raw = await response.text().catch(() => '');
+  const text = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (response.status === 502) return 'Host returned 502 Bad Gateway. The BuildBook host or proxy is not reachable.';
+  if (response.status === 503) return 'Host returned 503 Service Unavailable. The BuildBook host may be stopped.';
+  if (response.status === 401) return text || 'BuildBook access is required.';
+  return text ? text.slice(0, 220) : fallback;
 }
 
 export async function loadAppState() {
   if (isTauri()) {
-    const contents = await invoke('read_app_state');
+    const config = await invoke('read_sync_config');
+    cacheSyncConfig(config);
+    if (config.mode === 'client') {
+      const result = await invoke('sync_client_load');
+      publishSyncStatus(result);
+      return normalizeState(JSON.parse(result.contents));
+    }
+    const envelope = await invoke('read_app_state_envelope');
+    const contents = envelope.contents;
+    knownRevision = envelope.revision || '';
+    publishSyncStatus({
+      status: config.mode === 'host' ? 'host' : 'local',
+      pending: false,
+      message: config.mode === 'host' ? 'Hosting BuildBook data.' : 'Using local BuildBook data.',
+    });
     if (!contents) return normalizeState(DEFAULT_STATE);
     return normalizeState(JSON.parse(contents));
   }
 
   if (isLanWebClient()) {
+    await ensureAccessCookie();
     const response = await fetch('/api/state', { headers: apiHeaders() });
-    if (response.ok) return normalizeState(await response.json());
-    const message = await response.text();
-    if (response.status === 401) {
-      throw new Error(message || 'BuildBook access is required.');
+    if (response.ok) {
+      knownRevision = response.headers.get('X-BuildBook-Revision') || '';
+      return normalizeState(await response.json());
     }
-    throw new Error(message || 'Could not load BuildBook from this computer.');
+    throw new Error(await responseErrorMessage(response, 'Could not load BuildBook from this computer.'));
   }
 
   try {
@@ -70,7 +103,7 @@ export async function webLogin(username, password) {
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ username, password }),
   });
-  if (!response.ok) throw new Error(await response.text() || 'Could not log in.');
+  if (!response.ok) throw new Error(await responseErrorMessage(response, 'Could not log in.'));
 }
 
 export async function webLogout() {
@@ -78,23 +111,64 @@ export async function webLogout() {
   await fetch('/api/logout', { method: 'POST', headers: apiHeaders() });
 }
 
-export async function saveAppState(state) {
+export async function fetchWebAuthStatus() {
+  if (!isLanWebClient()) {
+    return {
+      loginEnabled: false,
+      loginRequired: false,
+      authenticated: true,
+      username: 'local',
+    };
+  }
+
+  const response = await fetch('/api/auth-status', { headers: apiHeaders() });
+  if (!response.ok) {
+    throw new Error(await responseErrorMessage(response, 'Could not reach the BuildBook host.'));
+  }
+  return response.json();
+}
+
+// `force` replaces whatever is saved without the revision check; use it only
+// when the user has chosen to overwrite everything (restoring a backup).
+export async function saveAppState(state, { force = false } = {}) {
   const normalized = normalizeState(state);
   const pretty = isTauri() || !isLanWebClient();
   const contents = JSON.stringify(normalized, null, pretty ? 2 : 0);
 
   if (isTauri()) {
-    await invoke('write_app_state', { contents });
+    const config = await invoke('read_sync_config');
+    cacheSyncConfig(config);
+    if (config.mode === 'client') {
+      const result = await invoke('sync_client_save', { contents });
+      publishSyncStatus(result);
+      if (result.status === 'conflict') {
+        throw new Error(result.message);
+      }
+      return normalized;
+    }
+    knownRevision = await invoke('write_app_state', {
+      contents,
+      baseRevision: force ? null : knownRevision || null,
+    }) || '';
+    publishSyncStatus({
+      status: config.mode === 'host' ? 'host' : 'local',
+      pending: false,
+      message: config.mode === 'host' ? 'Saved on host.' : 'Saved locally.',
+    });
     return normalized;
   }
 
   if (isLanWebClient()) {
     const response = await fetch('/api/state', {
       method: 'POST',
-      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      headers: apiHeaders({
+        'Content-Type': 'application/json',
+        ...(!force && knownRevision ? { 'X-BuildBook-Base-Revision': knownRevision } : {}),
+      }),
       body: contents,
     });
-    if (!response.ok) throw new Error(await response.text());
+    if (!response.ok) throw new Error(await responseErrorMessage(response, 'Could not save BuildBook to this computer.'));
+    knownRevision = (await response.json().catch(() => ({})))?.revision || '';
     return normalized;
   }
 

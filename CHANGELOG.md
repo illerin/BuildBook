@@ -1,5 +1,138 @@
 # Changelog
 
+## 0.4.0-test.16 - 2026-07-12
+
+Changes since test-v0.4.0-test.15.
+
+### Changes
+
+- Implement session-only API keys and progressive rendering
+
+## 0.4.0-test.15 - 2026-07-09
+
+Changes since test-v0.4.0-test.14.
+
+### Changes
+
+- Refactor category suggestion and option labels
+
+## 0.4.0-test.14 - 2026-07-05
+
+Changes since test-v0.4.0-test.13.
+
+### Changes
+
+- Revamp theme, and settings UI
+
+## 0.4.0-test.13 - 2026-07-03
+
+Changes since test-v0.4.0-test.12.
+
+### Changes
+
+- Add in a optional AI chat area
+- Add smoke tests and refactor Tauri backend
+
+## 0.4.0-test.12 - 2026-06-23
+
+Changes since test-v0.4.0-test.11.
+
+### Changes
+
+- Add runtime, version checks and LAN/sync improvements
+
+## 0.4.0-test.11 - 2026-06-23
+
+Changes since test-v0.4.0-test.10.
+
+### Changes
+
+- More adjustments to sync/combine methods
+
+## 0.4.0-test.10 - 2026-06-23
+
+Changes since test-v0.4.0-test.9.
+
+### Changes
+
+- Fixing some bugs in file tracking
+
+## 0.4.0-test.9 - 2026-06-21
+
+Changes since test-v0.4.0-test.8.
+
+### Changes
+
+- More connected client fixes
+
+## 0.4.0-test.8 - 2026-06-21
+
+Changes since test-v0.4.0-test.7.
+
+### Changes
+
+- Conflict dialog adjustments, Image on connected computed edits
+
+## 0.4.0-test.7 - 2026-06-21
+
+Changes since test-v0.4.0-test.6.
+
+### Changes
+
+- Further changes to sync computers
+- connected clients image edits
+
+## 0.4.0-test.6 - 2026-06-21
+
+Changes since test-v0.4.0-test.5.
+
+### Changes
+
+- Host Sync server edits
+
+## 0.4.0-test.5 - 2026-06-17
+
+Changes since test-v0.4.0-test.4.
+
+### Changes
+
+- Exclude local host discovery and add settings sections
+
+## 0.4.0-test.4 - 2026-06-17
+
+Changes since test-v0.4.0-test.3.
+
+### Changes
+
+- Add sync pairing, conflict resolution, and docs
+
+## 0.4.0-test.3 - 2026-06-12
+
+Changes since test-v0.4.0-test.2.
+
+### Changes
+
+- Creating Sync layer between two instances
+
+## 0.4.0-test.2 - 2026-06-11
+
+Changes since test-v0.4.0-test.1.
+
+### Changes
+
+- Fixed publish script
+- Add multi-computer sync and host discovery
+
+## 0.4.0-test.1 - 2026-06-11
+
+Changes since test-v0.3.197-test.9.
+
+### Changes
+
+- Add connection/auth status UI and checks
+- Add live minor publish option
+- Add major live publish option
+
 ## 0.4.0 - 2026-06-10
 
 Changes since v0.3.193.

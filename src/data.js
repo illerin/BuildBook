@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.4.0-test.16';
 
 export const STATUSES = ['active', 'paused', 'waiting', 'completed', 'archived'];
 
@@ -43,11 +43,11 @@ export const DEFAULT_CATEGORIES = [
 ];
 
 export const DEFAULT_FILE_TRACKERS = [
-  { id: 'tracker-datasheets', name: 'Datasheets', extensions: '.pdf', viewer: 'pdf', programPath: '', color: '#58a6ff' },
-  { id: 'tracker-firmware', name: 'Firmware', extensions: '.ino,.cpp,.h', viewer: 'text', programPath: '', color: '#56d364' },
-  { id: 'tracker-drawings', name: 'Drawings', extensions: '.dxf,.dwg', viewer: 'cad', programPath: '', color: '#d29922' },
-  { id: 'tracker-models', name: '3D Models', extensions: '.stl,.step,.obj', viewer: 'model', programPath: '', color: '#f778ba' },
-  { id: 'tracker-bom', name: 'PCB BOM', extensions: '.xlsx,.xls,.csv', viewer: 'spreadsheet', programPath: '', color: '#bc8cff' },
+  { id: 'tracker-datasheets', name: 'Datasheets', extensions: '.pdf', viewer: 'pdf', programPath: '', color: '#4da3ff' },
+  { id: 'tracker-firmware', name: 'Firmware', extensions: '.ino,.cpp,.h', viewer: 'text', programPath: '', color: '#4da3ff' },
+  { id: 'tracker-drawings', name: 'Drawings', extensions: '.dxf,.dwg', viewer: 'cad', programPath: '', color: '#4da3ff' },
+  { id: 'tracker-models', name: '3D Models', extensions: '.stl,.step,.obj', viewer: 'model', programPath: '', color: '#4da3ff' },
+  { id: 'tracker-bom', name: 'PCB BOM', extensions: '.xlsx,.xls,.csv', viewer: 'spreadsheet', programPath: '', color: '#4da3ff' },
 ];
 
 export const DEFAULT_PROJECT_STEPS = [
@@ -64,35 +64,11 @@ export const DEFAULT_PROJECT_STEPS = [
 ];
 
 export const DEFAULT_THEME = {
-  bg: '#0f1117',
-  sidebar: '#161b22',
-  surface: '#161b22',
-  surfaceRaised: '#21262d',
-  field: '#0d1117',
-  border: '#30363d',
-  borderSoft: '#21262d',
-  text: '#e1e4e8',
-  textMuted: '#8b949e',
-  textSoft: '#c9d1d9',
-  accent: '#58a6ff',
-  accentFill: '#1f6feb',
-  success: '#238636',
-  successHover: '#2ea043',
-  danger: '#da3633',
-  dangerHover: '#f85149',
-  warning: '#d29922',
-  projectTagBg: '#1b3a5a',
-  projectTagText: '#79c0ff',
-  statusActiveBg: '#1f6231',
-  statusActiveText: '#7ee787',
-  statusPausedBg: '#2d333b',
-  statusPausedText: '#adbac7',
-  statusWaitingBg: '#5a3e1b',
-  statusWaitingText: '#d29922',
-  statusCompletedBg: '#1b3a5a',
-  statusCompletedText: '#79c0ff',
-  statusArchivedBg: '#3d2a6b',
-  statusArchivedText: '#d2a8ff',
+  bg: '#101418',
+  surface: '#1c232b',
+  text: '#e8edf2',
+  accent: '#4da3ff',
+  success: '#62c08a',
 };
 
 export const DEFAULT_REVISION_SETTINGS = {
@@ -103,6 +79,43 @@ export const DEFAULT_REVISION_SETTINGS = {
   delayMinutes: 5,
   trackLinkedFiles: false,
 };
+
+export const PROJECT_TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'instructions', label: 'Instructions' },
+  { id: 'photos', label: 'Photos' },
+  { id: 'parts', label: 'Parts' },
+  { id: 'files', label: 'Files' },
+  { id: 'ai', label: 'AI Chat' },
+];
+
+export const DEFAULT_PROJECT_TABS = PROJECT_TABS
+  .filter((tab) => tab.id !== 'ai')
+  .map((tab) => tab.id);
+
+export const DEFAULT_PROJECT_AI_PERMISSIONS = {
+  overview: 'none',
+  instructions: 'none',
+  photos: 'none',
+  parts: 'none',
+  files: 'none',
+  libraryParts: 'read',
+  webResearch: 'none',
+};
+
+export function normalizeProjectTabs(value, fallback = DEFAULT_PROJECT_TABS) {
+  const validIds = new Set(PROJECT_TABS.map((tab) => tab.id));
+  const tabs = Array.isArray(value) ? [...new Set(value.filter((id) => validIds.has(id)))] : [];
+  return tabs.length ? tabs : [...fallback];
+}
+
+export function normalizeProjectAiPermissions(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  return Object.fromEntries(Object.keys(DEFAULT_PROJECT_AI_PERMISSIONS).map((key) => {
+    const mode = source[key] ?? DEFAULT_PROJECT_AI_PERMISSIONS[key];
+    return [key, mode === 'write' ? 'write' : mode === 'read' ? 'read' : 'none'];
+  }));
+}
 
 export const DEFAULT_WEB_AUTH = {
   enabled: false,
@@ -135,7 +148,10 @@ export const DEFAULT_STATE = {
     steps: DEFAULT_PROJECT_STEPS,
     checklist: ['Add project notes', 'Link parts', 'Attach latest schematic', 'Export build package'],
     fileTrackers: DEFAULT_FILE_TRACKERS,
+    tabs: DEFAULT_PROJECT_TABS,
   },
+  projectTabSettings: {},
+  projectAiSettings: {},
   revisionSettings: DEFAULT_REVISION_SETTINGS,
   storageLocations: [],
   projects: [],
@@ -275,13 +291,31 @@ export function normalizeState(raw, options = {}) {
       ...template,
       steps: rawSteps.length ? rawSteps : DEFAULT_STATE.template.steps,
       checklist: Array.isArray(template.checklist) ? template.checklist : DEFAULT_STATE.template.checklist,
+      tabs: normalizeProjectTabs(template.tabs),
       fileTrackers: (Array.isArray(template.fileTrackers) ? template.fileTrackers : DEFAULT_FILE_TRACKERS).map((tracker, index) => ({
         ...tracker,
-        color: tracker.color || DEFAULT_FILE_TRACKERS[index % DEFAULT_FILE_TRACKERS.length]?.color || '#58a6ff',
+        color: tracker.color || DEFAULT_FILE_TRACKERS[index % DEFAULT_FILE_TRACKERS.length]?.color || DEFAULT_THEME.accent,
       })),
     },
-    projects: (Array.isArray(state.projects) ? state.projects : DEFAULT_STATE.projects).map((project) => ({
+    projectTabSettings: Object.fromEntries(Object.entries(
+      state.projectTabSettings && typeof state.projectTabSettings === 'object' ? state.projectTabSettings : {},
+    ).map(([projectId, tabs]) => [projectId, normalizeProjectTabs(tabs)])),
+    projectAiSettings: Object.fromEntries(Object.entries(
+      state.projectAiSettings && typeof state.projectAiSettings === 'object' ? state.projectAiSettings : {},
+    ).map(([projectId, permissions]) => [projectId, normalizeProjectAiPermissions(permissions)])),
+    projects: (Array.isArray(state.projects) ? state.projects : DEFAULT_STATE.projects).map((project) => {
+      const rawNoteSheets = Array.isArray(project.noteSheets) ? project.noteSheets : [];
+      const noteSheets = rawNoteSheets.length
+        ? rawNoteSheets.map((sheet, index) => ({
+            id: String(sheet.id || `note-sheet-${index + 1}`),
+            title: String(sheet.title || (index === 0 ? 'Project Notes' : `Notes ${index + 1}`)).trim() || (index === 0 ? 'Project Notes' : `Notes ${index + 1}`),
+            content: String(sheet.content ?? sheet.notes ?? ''),
+          }))
+        : [{ id: 'project-notes', title: 'Project Notes', content: String(project.notes || '') }];
+      return {
       ...project,
+      notes: noteSheets[0]?.content || String(project.notes || ''),
+      noteSheets,
       revisionSettingsOverride: project.revisionSettingsOverride && typeof project.revisionSettingsOverride === 'object'
         ? {
             ...DEFAULT_REVISION_SETTINGS,
@@ -295,6 +329,8 @@ export function normalizeState(raw, options = {}) {
         baselinePath: file.baselinePath || '',
         baselineHash: file.baselineHash || '',
         baselineSize: Number(file.baselineSize) || 0,
+        linkedOwnerDeviceId: file.linkedOwnerDeviceId || '',
+        linkedOwnerDeviceName: file.linkedOwnerDeviceName || '',
         nextRevisionCheckAt: file.nextRevisionCheckAt || '',
         folderFiles: Array.isArray(file.folderFiles) ? file.folderFiles.map((child) => ({
           ...child,
@@ -313,7 +349,8 @@ export function normalizeState(raw, options = {}) {
         intro: project.instructions.intro || '',
         steps: Array.isArray(project.instructions.steps) ? project.instructions.steps : [],
       } : { intro: '', steps: [] },
-    })),
+    };
+    }),
     parts: (Array.isArray(state.parts) ? state.parts : DEFAULT_STATE.parts).map((part) => ({
       ...part,
       ...normalizePartStorage(part, storageLocations),
