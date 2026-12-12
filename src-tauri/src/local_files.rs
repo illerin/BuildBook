@@ -359,6 +359,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
 #[tauri::command]
 fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    if file_access::path_is_executable_type(&path) && remote_paths::is_remote(&app, &path) {
+        return Err("This link to a program was added from another device, so BuildBook will not run it. Link the file again on this computer if you trust it.".to_string());
+    }
     let target = readable_user_file_path(&app, &path)?;
     open_file_path_inner(&target)
 }
@@ -369,6 +372,9 @@ fn open_file_with_program(
     program_path: String,
     file_path: String,
 ) -> Result<(), String> {
+    if remote_paths::is_remote(&app, &program_path) {
+        return Err("This program path was set from another device, so BuildBook will not run it. Set the program again on this computer in Settings.".to_string());
+    }
     let program = normalized_existing_path(&program_path)?;
     let file = readable_user_file_path(&app, &file_path)?;
 

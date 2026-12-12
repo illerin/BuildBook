@@ -64,7 +64,79 @@ fn host_without_port(headers: &str) -> String {
     host.split(':').next().unwrap_or("").to_string()
 }
 
-fn host_is_local_or_private(headers: &str) -> bool {
+thread_local! {
+    /// TCP peer of the request this worker thread is serving.
+    static REQUEST_PEER: std::cell::Cell<Option<IpAddr>> = const { std::cell::Cell::new(None) };
+}
+
+fn set_request_peer(stream: &TcpStream) {
+    let peer = stream.peer_addr().ok().map(|address| address.ip());
+    REQUEST_PEER.with(|cell| cell.set(peer));
+}
+
+fn ip_is_local_or_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(value) => {
+            let octets = value.octets();
+            value.is_loopback()
+                || value.is_private()
+                || value.is_link_local()
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(value) => match value.to_ipv4_mapped() {
+            Some(mapped) => ip_is_local_or_private(IpAddr::V4(mapped)),
+            None => value.is_loopback() || value.is_unique_local() || value.is_unicast_link_local(),
+        },
+    }
+}
+
+fn request_peer_is_local_or_private() -> bool {
+    REQUEST_PEER
+        .with(|cell| cell.get())
+        .is_some_and(ip_is_local_or_private)
+}
+
+/// A reverse proxy connects from a local address on behalf of a remote visitor.
+fn request_was_forwarded(headers: &str) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "forwarded",
+        "via",
+    ]
+    .iter()
+    .any(|name| !header_value(headers, name).is_empty())
+}
+
+/// Whether the request really comes from this computer or the local network.
+/// The Host header is chosen by the client, so it can only narrow this down:
+/// the connection itself must come from a local address and must not have
+/// passed through a proxy.
+fn request_is_local_or_private(headers: &str) -> bool {
+    request_peer_is_local_or_private()
+        && !request_was_forwarded(headers)
+        && host_header_is_local_or_private(headers)
+}
+
+fn secure_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(a ^ b);
+    }
+    difference == 0
+}
+
+fn route_matches(path: &str, route: &str) -> bool {
+    path.strip_prefix(route)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('?') || rest.starts_with('/'))
+}
+
+fn host_header_is_local_or_private(headers: &str) -> bool {
     let host = host_without_port(headers);
     if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
         return true;
@@ -105,7 +177,7 @@ fn host_matches_allowed_entry(host: &str, entry: &str) -> bool {
 }
 
 fn host_is_allowed(auth: &WebAuthConfig, headers: &str) -> bool {
-    if !auth.enabled || host_is_local_or_private(headers) {
+    if !auth.enabled || request_is_local_or_private(headers) {
         return true;
     }
     let allowed = auth.allowed_hosts.as_deref().unwrap_or("").trim();
@@ -119,6 +191,10 @@ fn host_is_allowed(auth: &WebAuthConfig, headers: &str) -> bool {
 }
 
 fn request_is_https(headers: &str) -> bool {
+    // Only a proxy on this computer or network is believed about the scheme.
+    if !request_peer_is_local_or_private() {
+        return false;
+    }
     header_value(headers, "x-forwarded-proto")
         .split(',')
         .any(|value| value.trim().eq_ignore_ascii_case("https"))
@@ -138,10 +214,12 @@ fn method_requires_csrf_header(method: &str) -> bool {
 }
 
 fn session_signature(auth: &WebAuthConfig, expires: u64) -> String {
-    sha256_hex(&format!(
-        "{}\0{}\0{}\0{}",
-        auth.session_secret, auth.username, auth.password_hash, expires
-    ))
+    use hmac::{Hmac, Mac};
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(auth.session_secret.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(format!("{}\0{}\0{}", auth.username, auth.password_hash, expires).as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
 }
 
 fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
@@ -154,7 +232,7 @@ fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
     {
         return true;
     }
-    auth.scope == "all" || !host_is_local_or_private(headers)
+    auth.scope == "all" || !request_is_local_or_private(headers)
 }
 
 fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
@@ -165,7 +243,23 @@ fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
     let Ok(expires) = expires_text.parse::<u64>() else {
         return false;
     };
-    expires > now_seconds() && signature == session_signature(auth, expires)
+    let expected = session_signature(auth, expires);
+    expires > now_seconds() && !expected.is_empty() && secure_eq(signature, &expected)
+}
+
+const ACCESS_COOKIE: &str = "buildbook_access";
+
+fn request_token_matches(path: &str, headers: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    [
+        header_value(headers, "X-BuildBook-Token"),
+        cookie_value(headers, ACCESS_COOKIE),
+        query_value(path, "access"),
+    ]
+    .iter()
+    .any(|candidate| !candidate.is_empty() && secure_eq(candidate, expected))
 }
 
 fn request_auth_error(method: &str, path: &str, headers: &str) -> Option<&'static str> {
@@ -185,24 +279,17 @@ fn request_auth_error(method: &str, path: &str, headers: &str) -> Option<&'stati
     if !host_is_allowed(&web_auth, headers) {
         return Some("BuildBook host is not allowed.");
     }
-    let token_matches = !expected.is_empty()
-        && (query_value(path, "access") == expected
-            || header_value(headers, "X-BuildBook-Token") == expected);
-    if require_token {
-        if expected.is_empty() {
-            return Some("BuildBook access code is required.");
-        }
-        if !token_matches {
-            return Some("BuildBook access code is required.");
-        }
+    if require_token && !request_token_matches(path, headers, &expected) {
+        return Some("BuildBook access code is required.");
     }
-    if web_auth_requires_login(&web_auth, headers) {
-        if !request_has_web_session(&web_auth, headers) {
-            return Some("BuildBook login is required.");
-        }
-        if method_requires_csrf_header(method) && !request_has_app_header(headers) {
-            return Some("BuildBook request header is required.");
-        }
+    if web_auth_requires_login(&web_auth, headers) && !request_has_web_session(&web_auth, headers)
+    {
+        return Some("BuildBook login is required.");
+    }
+    // Cookies and open access are sent by the browser on its own, so every
+    // change must carry a header that another website cannot add.
+    if method_requires_csrf_header(method) && !request_has_app_header(headers) {
+        return Some("BuildBook request header is required.");
     }
     None
 }
@@ -283,17 +370,18 @@ fn paired_device_auth_error(
     if device_id.trim().is_empty() || token.trim().is_empty() {
         return Some("BuildBook paired device credential is required.");
     }
-    let mut config = load_sync_config(app).unwrap_or_default();
     let expected_hash = sha256_hex(token.trim());
     let now = now_seconds();
-    let mut changed = false;
+    // Held across read-modify-write so a concurrent pairing is not lost.
+    let _guard = sync_config_lock().lock().ok();
+    let mut config = load_sync_config(app).unwrap_or_default();
     for device in &mut config.paired_devices {
-        if device.device_id == device_id && !device.revoked && device.token_hash == expected_hash {
+        if device.device_id == device_id
+            && !device.revoked
+            && secure_eq(&device.token_hash, &expected_hash)
+        {
             if now.saturating_sub(device.last_seen_at) > 60 {
                 device.last_seen_at = now;
-                changed = true;
-            }
-            if changed {
                 let _ = save_sync_config(app, &config);
             }
             return None;
@@ -352,9 +440,7 @@ fn request_token_error(path: &str, headers: &str) -> Option<&'static str> {
     if expected.is_empty() {
         return Some("BuildBook access code is required.");
     }
-    if query_value(path, "access") != expected
-        && header_value(headers, "X-BuildBook-Token") != expected
-    {
+    if !request_token_matches(path, headers, &expected) {
         return Some("BuildBook access code is required.");
     }
     None
@@ -363,20 +449,25 @@ fn request_token_error(path: &str, headers: &str) -> Option<&'static str> {
 fn blocked_public_fetch_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(value) => {
+            let octets = value.octets();
             value.is_private()
                 || value.is_loopback()
                 || value.is_link_local()
                 || value.is_broadcast()
                 || value.is_multicast()
-                || value.is_unspecified()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         }
-        IpAddr::V6(value) => {
-            value.is_loopback()
-                || value.is_multicast()
-                || value.is_unspecified()
-                || value.is_unique_local()
-                || value.is_unicast_link_local()
-        }
+        IpAddr::V6(value) => match value.to_ipv4_mapped() {
+            Some(mapped) => blocked_public_fetch_ip(IpAddr::V4(mapped)),
+            None => {
+                value.is_loopback()
+                    || value.is_multicast()
+                    || value.is_unspecified()
+                    || value.is_unique_local()
+                    || value.is_unicast_link_local()
+            }
+        },
     }
 }
 
@@ -434,68 +525,56 @@ fn validate_public_web_url(url: &str) -> Result<ValidatedPublicWebUrl, String> {
     })
 }
 
-fn collect_state_file_paths(value: &serde_json::Value, paths: &mut HashSet<String>) {
-    const PATH_KEYS: &[&str] = &[
-        "baselinePath",
-        "image",
-        "imageThumbnail",
-        "markupPath",
-        "markupThumbnailPath",
-        "path",
-        "sourcePath",
-        "thumbnailPath",
-    ];
+type StatePathCache = Option<(std::time::SystemTime, u64, Arc<HashSet<String>>)>;
 
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                if PATH_KEYS.contains(&key.as_str()) {
-                    if let Some(path) = child
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|path| !path.is_empty())
-                    {
-                        if let Ok(canonical) = std::fs::canonicalize(path.trim_matches('"')) {
-                            paths.insert(canonical.to_string_lossy().to_lowercase());
-                        }
-                    }
-                }
-                collect_state_file_paths(child, paths);
-            }
+static STATE_PATH_CACHE: OnceLock<Mutex<StatePathCache>> = OnceLock::new();
+
+/// Normalized file paths referenced by the saved state, re-read only when the
+/// state file changes.
+fn state_referenced_paths(app: &tauri::AppHandle) -> Option<Arc<HashSet<String>>> {
+    let state_path = state_file_path(app).ok()?;
+    let metadata = std::fs::metadata(&state_path).ok()?;
+    let stamp = (metadata.modified().ok()?, metadata.len());
+    let mut cache = STATE_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    if let Some((modified, length, paths)) = cache.as_ref() {
+        if (*modified, *length) == stamp {
+            return Some(paths.clone());
         }
-        serde_json::Value::Array(items) => {
-            for child in items {
-                collect_state_file_paths(child, paths);
-            }
-        }
-        _ => {}
     }
+    let contents = std::fs::read_to_string(&state_path).ok()?;
+    let state = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
+    let paths = Arc::new(remote_paths::state_file_paths(&state));
+    *cache = Some((stamp.0, stamp.1, paths.clone()));
+    Some(paths)
 }
 
-fn file_api_path_allowed(app: &tauri::AppHandle, path: &str) -> bool {
-    let Ok(canonical) = std::fs::canonicalize(path.trim_matches('"')) else {
-        return false;
-    };
-    if storage_roots(app)
-        .ok()
-        .and_then(|roots| canonical_under_roots(path, &roots))
-        .is_some()
-    {
-        return true;
-    }
+/// Managed storage roots as written and as resolved, for text comparison.
+fn managed_root_spellings(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let roots = storage_roots(app).unwrap_or_default();
+    let resolved = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<Vec<_>>();
+    roots.into_iter().chain(resolved).collect()
+}
 
-    let Ok(state_path) = state_file_path(app) else {
+/// The request path is compared as text first, so a path that is not allowed
+/// (including a network location) is never looked up on the filesystem.
+fn file_api_path_allowed(app: &tauri::AppHandle, path: &str) -> bool {
+    let normalized = remote_paths::normalize_path_text(path);
+    if normalized.is_empty() {
         return false;
-    };
-    let Ok(contents) = std::fs::read_to_string(state_path) else {
-        return false;
-    };
-    let Ok(state) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return false;
-    };
-    let mut referenced = HashSet::new();
-    collect_state_file_paths(&state, &mut referenced);
-    referenced.contains(&canonical.to_string_lossy().to_lowercase())
+    }
+    if remote_paths::lexically_under(&normalized, &managed_root_spellings(app)) {
+        return storage_roots(app)
+            .ok()
+            .and_then(|roots| canonical_under_roots(path, &roots))
+            .is_some();
+    }
+    // A linked file outside managed storage is served only when the desktop
+    // user of this computer linked it, not when a remote writer named it.
+    state_referenced_paths(app).is_some_and(|paths| paths.contains(&normalized))
+        && !remote_paths::is_remote(app, path)
 }
 
 #[derive(serde::Deserialize)]
@@ -584,11 +663,30 @@ fn send_web_auth_status(stream: &mut TcpStream, headers: &str) {
         },
     };
     let body = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-    send_response(
+    // A browser that proved the access code in a header gets it back as an
+    // HttpOnly cookie, so image and download URLs do not need to carry it.
+    let token = lan_mutex()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|server| server.token.clone()))
+        .unwrap_or_default();
+    let mut extra = Vec::new();
+    let presented = header_value(headers, "X-BuildBook-Token");
+    if !token.is_empty()
+        && secure_eq(&presented, &token)
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
+    {
+        let secure = if request_is_https(headers) { "; Secure" } else { "" };
+        extra.push(format!(
+            "Set-Cookie: {ACCESS_COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict{secure}"
+        ));
+    }
+    send_response_with_headers(
         stream,
         "200 OK",
         "application/json; charset=utf-8",
         body.as_bytes(),
+        &extra,
     );
 }
 
@@ -643,7 +741,8 @@ fn handle_web_login(stream: &mut TcpStream, body: &[u8], headers: &str, source: 
         auth.username.trim()
     };
     let expected_hash = password_hash(&request.password, &auth);
-    if request.username.trim() != expected_user || expected_hash != auth.password_hash {
+    let user_matches = secure_eq(request.username.trim(), expected_user);
+    if !secure_eq(&expected_hash, &auth.password_hash) || !user_matches {
         record_web_login_failure(source);
         send_response(
             stream,
@@ -716,7 +815,7 @@ fn handle_lan_info_routes(
     headers: &str,
     stream: &mut TcpStream,
 ) -> bool {
-    if path.starts_with("/api/discovery") {
+    if route_matches(path, "/api/discovery") {
         let host_config = load_sync_config(app).unwrap_or_default();
         if host_config.mode != "host" {
             send_response(
@@ -733,7 +832,7 @@ fn handle_lan_info_routes(
         return true;
     }
 
-    if path.starts_with("/api/host-info") {
+    if route_matches(path, "/api/host-info") {
         if let Some(error) = request_token_error(path, headers) {
             send_response(
                 stream,
@@ -749,7 +848,7 @@ fn handle_lan_info_routes(
         return true;
     }
 
-    if path.starts_with("/api/auth-status") {
+    if route_matches(path, "/api/auth-status") {
         send_web_auth_status(stream, headers);
         return true;
     }
@@ -764,7 +863,7 @@ fn handle_web_session_routes(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if path.starts_with("/api/login") {
+    if route_matches(path, "/api/login") {
         if method == "POST" {
             if !request_has_app_header(headers) {
                 send_response(
@@ -785,7 +884,7 @@ fn handle_web_session_routes(
         return false;
     }
 
-    if path.starts_with("/api/logout") {
+    if route_matches(path, "/api/logout") {
         if method == "POST" {
             if !request_has_app_header(headers) {
                 send_response(
@@ -812,9 +911,18 @@ fn handle_lan_sync_pair_route(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/sync/pair") {
+    if !route_matches(path, "/api/sync/pair") {
         return false;
     }
+    if method != "POST" {
+        send_method_not_allowed(stream);
+        return true;
+    }
+    // Read the body before taking the lock so a slow sender cannot hold it.
+    let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
+        return true;
+    };
+    let _guard = sync_config_lock().lock().ok();
     let mut host_config = load_sync_config(app).unwrap_or_default();
     if host_config.mode != "host" {
         send_response(
@@ -825,17 +933,11 @@ fn handle_lan_sync_pair_route(
         );
         return true;
     }
-    if method != "POST" {
-        return true;
-    }
     let now = now_seconds();
     if host_config.pairing_locked_until > now {
         send_response(stream, "429 Too Many Requests", "text/plain; charset=utf-8", b"Pairing is temporarily locked after too many failed attempts. Generate a new code or wait 5 minutes.");
         return true;
     }
-    let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
-        return true;
-    };
     let request = match serde_json::from_slice::<PairDeviceRequest>(&body) {
         Ok(request) => request,
         Err(error) => {
@@ -850,7 +952,7 @@ fn handle_lan_sync_pair_route(
     };
     if host_config.pairing_code.trim().is_empty()
         || host_config.pairing_code_expires_at < now_seconds()
-        || request.pairing_code.trim() != host_config.pairing_code
+        || !secure_eq(request.pairing_code.trim(), &host_config.pairing_code)
     {
         host_config.pairing_failed_attempts = host_config.pairing_failed_attempts.saturating_add(1);
         if host_config.pairing_failed_attempts >= 5 {
@@ -922,6 +1024,15 @@ fn handle_lan_sync_pair_route(
     true
 }
 
+fn send_method_not_allowed(stream: &mut TcpStream) {
+    send_response(
+        stream,
+        "405 Method Not Allowed",
+        "text/plain; charset=utf-8",
+        b"Method not allowed.",
+    );
+}
+
 fn handle_lan_sync_checkout_route(
     app: &tauri::AppHandle,
     method: &str,
@@ -930,7 +1041,7 @@ fn handle_lan_sync_checkout_route(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/sync/checkout") {
+    if !route_matches(path, "/api/sync/checkout") {
         return false;
     }
     if let Some(error) = request_sync_auth_error(app, path, headers) {
@@ -953,6 +1064,7 @@ fn handle_lan_sync_checkout_route(
         return true;
     }
     if method != "POST" {
+        send_method_not_allowed(stream);
         return true;
     }
     let Some(body) = request_body_or_bad_request(stream, initial, headers) else {
@@ -1015,7 +1127,7 @@ fn handle_lan_sync_revision_route(
     headers: &str,
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/sync/revision") {
+    if !route_matches(path, "/api/sync/revision") {
         return false;
     }
     if !ensure_host_sync_route(app, path, headers, stream) {
@@ -1059,7 +1171,7 @@ fn handle_lan_sync_state_route(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/sync/state") {
+    if !route_matches(path, "/api/sync/state") {
         return false;
     }
     if !ensure_host_sync_route(app, path, headers, stream) {
@@ -1176,6 +1288,12 @@ fn handle_lan_sync_state_route(
                 return true;
             }
         };
+        remote_paths::record_network_write(
+            app,
+            &current_contents,
+            &next_contents,
+            &managed_root_spellings(app),
+        );
         if let Err(error) = write_app_state_inner(app, &next_contents) {
             send_response(
                 stream,
@@ -1208,7 +1326,7 @@ fn handle_lan_state_route(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/state") {
+    if !route_matches(path, "/api/state") {
         return false;
     }
     if let Some(error) = request_auth_error(method, path, headers) {
@@ -1222,11 +1340,15 @@ fn handle_lan_state_route(
     }
     if method == "GET" {
         match read_app_state(app.clone()).map(|value| value.unwrap_or_else(|| "{}".to_string())) {
-            Ok(contents) => send_response(
+            Ok(contents) => send_response_with_headers(
                 stream,
                 "200 OK",
                 "application/json; charset=utf-8",
                 contents.as_bytes(),
+                &[format!(
+                    "X-BuildBook-Revision: {}",
+                    state_revision(&contents).unwrap_or_default()
+                )],
             ),
             Err(error) => send_response(
                 stream,
@@ -1254,12 +1376,42 @@ fn handle_lan_state_route(
                 return true;
             }
         };
-        match write_app_state(app.clone(), contents) {
-            Ok(()) => send_response(
+        let base_revision = header_value(headers, "X-BuildBook-Base-Revision");
+        let result = (|| -> Result<Result<String, String>, String> {
+            let _guard = state_write_lock()
+                .lock()
+                .map_err(|_| "Could not lock BuildBook state.".to_string())?;
+            let current = read_app_state(app.clone())?.unwrap_or_else(|| "{}".to_string());
+            // A browser saving on top of data it has not seen would silently
+            // erase someone else's edits, so it must name what it started from.
+            if !base_revision.is_empty()
+                && base_revision != state_revision(&current).unwrap_or_default()
+            {
+                return Ok(Err(STATE_CHANGED_MESSAGE.to_string()));
+            }
+            remote_paths::record_network_write(
+                app,
+                &current,
+                &contents,
+                &managed_root_spellings(app),
+            );
+            write_app_state_inner(app, &contents)?;
+            Ok(Ok(state_revision(&contents).unwrap_or_default()))
+        })();
+        match result {
+            Ok(Ok(revision)) => send_response(
                 stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                b"{\"ok\":true}",
+                serde_json::json!({ "ok": true, "revision": revision })
+                    .to_string()
+                    .as_bytes(),
+            ),
+            Ok(Err(conflict)) => send_response(
+                stream,
+                "409 Conflict",
+                "text/plain; charset=utf-8",
+                conflict.as_bytes(),
             ),
             Err(error) => send_response(
                 stream,
@@ -1281,7 +1433,7 @@ fn handle_lan_file_route(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/files") {
+    if !route_matches(path, "/api/files") {
         return false;
     }
     if let Some(error) = request_file_auth_error(app, method, path, headers) {
@@ -1415,7 +1567,7 @@ fn handle_lan_download_url_route(
     headers: &str,
     stream: &mut TcpStream,
 ) -> bool {
-    if !path.starts_with("/api/download-url") {
+    if !route_matches(path, "/api/download-url") {
         return false;
     }
     if let Some(error) = request_file_auth_error(app, method, path, headers) {
@@ -1462,7 +1614,7 @@ fn handle_lan_storage_routes(
     initial: &[u8],
     stream: &mut TcpStream,
 ) -> bool {
-    if path.starts_with("/api/storage-scan") {
+    if route_matches(path, "/api/storage-scan") {
         if let Some(error) = request_auth_error(method, path, headers) {
             send_response(
                 stream,
@@ -1502,7 +1654,7 @@ fn handle_lan_storage_routes(
         }
     }
 
-    if path.starts_with("/api/reset-storage") {
+    if route_matches(path, "/api/reset-storage") {
         if let Some(error) = request_auth_error(method, path, headers) {
             send_response(
                 stream,
@@ -1598,13 +1750,41 @@ fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut Tcp
     }
 }
 
+const REQUEST_HEADER_LIMIT_BYTES: usize = 64 * 1024;
+const REQUEST_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads until the end of the headers, however the client split them across
+/// packets, within one overall deadline so a trickling client cannot hold a
+/// worker. Any body bytes that arrived with the headers stay in the buffer.
+fn read_request_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let mut buffer = Vec::with_capacity(8 * 1024);
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(buffer);
+        }
+        let remaining = REQUEST_HEADER_DEADLINE.checked_sub(started.elapsed())?;
+        if buffer.len() >= REQUEST_HEADER_LIMIT_BYTES || remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 fn serve_lan_request(app: tauri::AppHandle, mut stream: TcpStream) {
-    let mut buffer = vec![0; 64 * 1024];
-    let count = match stream.read(&mut buffer) {
-        Ok(count) => count,
-        Err(_) => return,
+    set_request_peer(&stream);
+    let Some(buffer) = read_request_head(&mut stream) else {
+        return;
     };
-    buffer.truncate(count);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let request = String::from_utf8_lossy(&buffer);
     let mut lines = request.lines();
     let Some(first_line) = lines.next() else {
@@ -1678,6 +1858,9 @@ fn serve_lan_request(app: tauri::AppHandle, mut stream: TcpStream) {
     serve_lan_static_request(&app, path, &mut stream);
 }
 
+const LAN_WORKER_THREADS: usize = 24;
+const STATE_CHANGED_MESSAGE: &str = "BuildBook data was changed somewhere else since this page loaded it. Reload to get the latest data, then make the change again.";
+
 #[tauri::command]
 fn start_lan_server(
     app: tauri::AppHandle,
@@ -1741,7 +1924,7 @@ fn start_lan_server(
     let discovery_url = url.clone();
     let (connection_sender, connection_receiver) = std::sync::mpsc::sync_channel::<TcpStream>(32);
     let connection_receiver = Arc::new(Mutex::new(connection_receiver));
-    for _ in 0..8 {
+    for _ in 0..LAN_WORKER_THREADS {
         let receiver = connection_receiver.clone();
         let worker_stop = stop.clone();
         let worker_app = app.clone();
@@ -1755,7 +1938,6 @@ fn start_lan_server(
                     continue;
                 };
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                 serve_lan_request(worker_app.clone(), stream);
             }
         });
@@ -1890,5 +2072,73 @@ mod lan_server_tests {
         assert!(validate_public_web_url("http://127.0.0.1/file.png").is_err());
         assert!(validate_public_web_url("http://[::1]/file.png").is_err());
         assert!(validate_public_web_url("file:///tmp/file.png").is_err());
+        assert!(validate_public_web_url("http://[::ffff:127.0.0.1]/file.png").is_err());
+        assert!(validate_public_web_url("http://100.64.0.1/file.png").is_err());
+        assert!(validate_public_web_url("http://0.1.2.3/file.png").is_err());
+    }
+
+    fn auth(scope: &str) -> WebAuthConfig {
+        WebAuthConfig {
+            enabled: true,
+            scope: scope.to_string(),
+            password_hash: "hash".to_string(),
+            password_salt: "salt".to_string(),
+            session_secret: "secret".to_string(),
+            ..WebAuthConfig::default()
+        }
+    }
+
+    fn with_peer(peer: &str, check: impl FnOnce()) {
+        REQUEST_PEER.with(|cell| cell.set(Some(peer.parse().unwrap())));
+        check();
+        REQUEST_PEER.with(|cell| cell.set(None));
+    }
+
+    #[test]
+    fn login_is_required_when_a_remote_peer_claims_a_local_host() {
+        let headers = "GET / HTTP/1.1\r\nHost: 192.168.1.20:8787";
+        with_peer("203.0.113.9", || {
+            assert!(web_auth_requires_login(&auth("remote"), headers));
+        });
+        with_peer("192.168.1.50", || {
+            assert!(!web_auth_requires_login(&auth("remote"), headers));
+            assert!(web_auth_requires_login(&auth("all"), headers));
+        });
+    }
+
+    #[test]
+    fn login_is_required_for_requests_forwarded_by_a_local_proxy() {
+        let headers = "GET / HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-Forwarded-For: 203.0.113.9";
+        with_peer("127.0.0.1", || {
+            assert!(web_auth_requires_login(&auth("remote"), headers));
+        });
+    }
+
+    #[test]
+    fn session_cookie_must_carry_a_valid_signature() {
+        let config = auth("all");
+        let expires = now_seconds() + 60;
+        let good = format!(
+            "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.{}",
+            session_signature(&config, expires)
+        );
+        let forged = format!("GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.deadbeef");
+        assert!(request_has_web_session(&config, &good));
+        assert!(!request_has_web_session(&config, &forged));
+    }
+
+    #[test]
+    fn routes_match_whole_segments_only() {
+        assert!(route_matches("/api/files?path=x", "/api/files"));
+        assert!(route_matches("/api/files", "/api/files"));
+        assert!(!route_matches("/api/files-meta", "/api/files"));
+    }
+
+    #[test]
+    fn secure_eq_compares_exactly() {
+        assert!(secure_eq("abc", "abc"));
+        assert!(!secure_eq("abc", "abd"));
+        assert!(!secure_eq("abc", "abcd"));
+        assert!(!secure_eq("", "a"));
     }
 }

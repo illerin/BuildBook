@@ -43,6 +43,16 @@ jobs:
             throw "Release tag ${{ github.ref_name }} does not match app version test-v$version."
           }
 
+      - name: Run frontend tests
+        timeout-minutes: 10
+        run: npm test
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Load release notes
         id: notes
         shell: pwsh

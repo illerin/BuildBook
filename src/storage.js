@@ -4,6 +4,22 @@ import { apiHeaders, cacheSyncConfig, isLanWebClient, isTauri, lanToken as runti
 
 const STORAGE_KEY = 'buildbook-state';
 let lastSyncStatus = { status: 'local', pending: false, message: 'Using local BuildBook data.' };
+// Revision of the saved data this window last loaded or wrote. Sent with each
+// save so the host refuses to overwrite a change this window has not seen.
+let knownRevision = '';
+let accessCookieRequested = false;
+
+// Image and download URLs cannot send the access-code header, so ask the host
+// once to hand the code back as an HttpOnly cookie before any are rendered.
+async function ensureAccessCookie() {
+  if (accessCookieRequested || !runtimeLanToken()) return;
+  accessCookieRequested = true;
+  try {
+    await fetch('/api/auth-status', { headers: apiHeaders() });
+  } catch {
+    accessCookieRequested = false;
+  }
+}
 
 export function isRemoteBuildBookClient() {
   return isLanWebClient();
@@ -50,7 +66,9 @@ export async function loadAppState() {
       publishSyncStatus(result);
       return normalizeState(JSON.parse(result.contents));
     }
-    const contents = await invoke('read_app_state');
+    const envelope = await invoke('read_app_state_envelope');
+    const contents = envelope.contents;
+    knownRevision = envelope.revision || '';
     publishSyncStatus({
       status: config.mode === 'host' ? 'host' : 'local',
       pending: false,
@@ -61,8 +79,12 @@ export async function loadAppState() {
   }
 
   if (isLanWebClient()) {
+    await ensureAccessCookie();
     const response = await fetch('/api/state', { headers: apiHeaders() });
-    if (response.ok) return normalizeState(await response.json());
+    if (response.ok) {
+      knownRevision = response.headers.get('X-BuildBook-Revision') || '';
+      return normalizeState(await response.json());
+    }
     throw new Error(await responseErrorMessage(response, 'Could not load BuildBook from this computer.'));
   }
 
@@ -106,7 +128,9 @@ export async function fetchWebAuthStatus() {
   return response.json();
 }
 
-export async function saveAppState(state) {
+// `force` replaces whatever is saved without the revision check; use it only
+// when the user has chosen to overwrite everything (restoring a backup).
+export async function saveAppState(state, { force = false } = {}) {
   const normalized = normalizeState(state);
   const pretty = isTauri() || !isLanWebClient();
   const contents = JSON.stringify(normalized, null, pretty ? 2 : 0);
@@ -122,7 +146,10 @@ export async function saveAppState(state) {
       }
       return normalized;
     }
-    await invoke('write_app_state', { contents });
+    knownRevision = await invoke('write_app_state', {
+      contents,
+      baseRevision: force ? null : knownRevision || null,
+    }) || '';
     publishSyncStatus({
       status: config.mode === 'host' ? 'host' : 'local',
       pending: false,
@@ -134,10 +161,14 @@ export async function saveAppState(state) {
   if (isLanWebClient()) {
     const response = await fetch('/api/state', {
       method: 'POST',
-      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      headers: apiHeaders({
+        'Content-Type': 'application/json',
+        ...(!force && knownRevision ? { 'X-BuildBook-Base-Revision': knownRevision } : {}),
+      }),
       body: contents,
     });
     if (!response.ok) throw new Error(await responseErrorMessage(response, 'Could not save BuildBook to this computer.'));
+    knownRevision = (await response.json().catch(() => ({})))?.revision || '';
     return normalized;
   }
 

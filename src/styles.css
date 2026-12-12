@@ -5742,3 +5742,59 @@ article h3,
     width: 100%;
   }
 }
+
+/* Close buttons on part views use the accent fill (like Change Image) so they
+   stand apart from the neutral action buttons beside them. */
+button.close-button {
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+button.close-button:hover {
+  background: color-mix(in srgb, var(--accent) 84%, var(--text));
+}
+
+@media (max-width: 700px) {
+  button.close-button {
+    min-height: 36px;
+  }
+
+  /* Title and Close share the first row; the other actions wrap below. */
+  .part-editor-title h2 {
+    flex: 1 1 60%;
+    min-width: 0;
+    margin: 0;
+  }
+
+  .part-editor-title .close-button {
+    flex: 0 0 auto;
+    align-self: flex-start;
+  }
+
+  .part-editor-title button:not(.close-button) {
+    flex: 1 1 0;
+  }
+
+  /* Parts library: the category dropdown already does what the category list
+     does, so the list is dropped on phones and search + category stay pinned
+     while the parts scroll. */
+  .parts-library-page .library-sidebar {
+    display: none;
+  }
+
+  .parts-library-page .parts-library-toolbar {
+    position: sticky;
+    top: 44px;
+    z-index: 20;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 42%);
+    margin: 0 -10px 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+}

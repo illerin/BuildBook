@@ -153,6 +153,8 @@ Focused Rust modules:
 - `state.rs`: state validation, atomic writes, and snapshots
 - `storage.rs`: managed storage scanning, cleanup, and folder enumeration
 - `file_access.rs`: path normalization, private-path guards, and OS opening
+- `remote_paths.rs`: records file and program paths that entered the state over
+  the network, so they are not trusted on this computer
 - `lan.rs`: HTTP parsing and response helpers
 - `thumbnails.rs`: Windows shell thumbnails
 
@@ -194,12 +196,18 @@ contents are:
 - `buildbook-device.json`: device and sync configuration
 - `buildbook-sync-base.json`: client merge base
 - `buildbook-sync-conflict.json`: conflict host snapshot
+- `buildbook-remote-paths.json`: paths added to the state by browsers or paired
+  devices (untrusted on this computer)
 - `state-backups/`: recent and weekly state snapshots
 - `uploads/`: managed project and library assets
 - `working/`: editable and cached working files
 
 State writes validate a JSON-object root, write and flush a temporary file, and
 replace the prior state under a process lock.
+
+Saves from the desktop window and from LAN browsers name the revision they were
+based on (`write_app_state` `baseRevision`, `X-BuildBook-Base-Revision`). A save
+based on an older revision is refused instead of overwriting newer data.
 
 The application distinguishes managed files, externally linked files, and
 client cache files. Private state and device files must never be exposed through
@@ -263,6 +271,13 @@ unsupported valid data.
 - Constrain destructive file actions to managed storage roots.
 - Keep URL-download validation and blocked-address checks intact.
 - Keep application headers on mutating LAN routes.
+- Decide "local" from the TCP peer address, never from the `Host` header alone.
+- Compare a requested path as text against the allowed set before resolving it;
+  resolving a network path contacts that server.
+- Record paths from every network state write with
+  `remote_paths::record_network_write` before saving.
+- Hold `sync_config_lock` across any host-side read-modify-write of the device
+  settings.
 - Do not weaken token, session, pairing, or per-device checks.
 - Do not expose the direct LAN server as an internet-grade service.
 

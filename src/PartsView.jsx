@@ -161,7 +161,7 @@ function PartInfoModal({ part, categories, onClose, onUnlink, onEdit, onUpdatePa
           <div className="row-actions project-part-header-actions">
             <button className="danger-fill" onClick={() => onUnlink(part.id)}>Unlink</button>
             <button className="ghost" onClick={() => onEdit(part.id)}>Edit</button>
-            <button className="ghost" onClick={onClose}>Close</button>
+            <button className="close-button" onClick={onClose}>Close</button>
           </div>
         </div>
         <div className="project-part-content">
@@ -1365,9 +1365,9 @@ function PartEditor({ part, categories, projects, storageLocations = [], onUpdat
 
   return (
     <section className="panel detail-panel">
-      <div className="section-title">
+      <div className="section-title part-editor-title">
         <h2>{part.name}</h2>
-        {onClose && <button className="ghost" onClick={onClose}>Close</button>}
+        {onClose && <button className="close-button" onClick={onClose}>Close</button>}
         <button className="ghost" onClick={() => downloadBytes(`${safeName(part.name)}-part-info.txt`, new TextEncoder().encode(partInfoText(part, categories)), 'text/plain')}>Export Info</button>
         <button className="ghost" onClick={onDuplicate}>Duplicate</button>
         <button className="ghost danger-button" onClick={onDelete}>Delete</button>

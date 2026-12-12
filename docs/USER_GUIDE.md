@@ -220,6 +220,12 @@ The Imports view accepts supported CSV, text, and PDF supplier files.
 6. Fetch an image when a usable image URL is available.
 7. Apply individual items or the complete batch.
 
+Rows for parts that are already in the library start as **Skip** and are
+labelled "Already in library". BuildBook recognizes them by product link
+(AliExpress links match by item number, whatever tracking text follows), by a
+supplier SKU recorded in an earlier import, or by an identical name when the row
+has no link. Change the action to merge if you want to update the existing part.
+
 Import records can be removed later. When BuildBook can safely identify parts
 created by that batch, it can also offer to remove those parts.
 

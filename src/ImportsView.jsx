@@ -28,7 +28,11 @@ function Imports({ state, updateState }) {
       const text = lowerName.endsWith('.pdf') ? await extractBasicPdfText(file) : await file.text();
       const rows = lowerName.endsWith('.pdf') ? createSupplierRowsFromText(text) : parseCsv(text);
       if (!rows.length) throw new Error('No importable part rows were found in that file.');
-      const items = createImportItemsFromRows(rows, state.parts, state.categories);
+      const items = createImportItemsFromRows(rows, state.parts, state.categories, state.importBatches);
+      const alreadyImportedCount = items.filter((item) => item.alreadyImported).length;
+      if (alreadyImportedCount) {
+        setImportNotice(`${alreadyImportedCount} of ${items.length} part${items.length === 1 ? '' : 's'} in ${file.name} ${alreadyImportedCount === 1 ? 'is' : 'are'} already in your library and set to Skip. Change the action to Merge to update the existing part instead.`);
+      }
       const batch = {
         id: makeId('batch'),
         name: file.name,
@@ -257,7 +261,7 @@ function Imports({ state, updateState }) {
                       </div>
                     )}
                     <input value={item.name} onChange={(event) => updateItem(selectedBatch.id, item.id, { name: event.target.value })} disabled={item.status !== 'draft'} />
-                    <span>{item.matchQuality === 'none' ? 'No suggestion' : item.matchQuality === 'exact' ? 'Exact match' : 'Recommended match'}</span>
+                    <span>{item.alreadyImported ? 'Already in library' : item.matchQuality === 'none' ? 'No suggestion' : item.matchQuality === 'exact' ? 'Exact match' : 'Recommended match'}</span>
                     {item.quantity > 1 && <small>Quantity: {item.quantity}</small>}
                     {item.productUrl && <small>{item.productUrl}</small>}
                     {item.imageUrl && <small>{item.imagePath ? 'Image saved locally' : item.imageUrl}</small>}

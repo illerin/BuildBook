@@ -14,6 +14,7 @@ use tauri::{
 
 mod file_access;
 mod lan;
+mod remote_paths;
 mod state;
 mod storage;
 mod thumbnails;
@@ -27,8 +28,9 @@ use lan::{
     send_response_with_headers,
 };
 use state::{
-    list_state_backups, read_app_state, restore_state_backup, state_file_path, state_write_lock,
-    validate_state_contents, write_app_state, write_app_state_inner,
+    list_state_backups, read_app_state, read_app_state_envelope, restore_state_backup,
+    state_file_path, state_write_lock, validate_state_contents, write_app_state,
+    write_app_state_inner,
 };
 use storage::{
     canonical_under_roots, cleanup_orphaned_files, delete_managed_files, list_folder_files,
@@ -99,6 +101,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             read_app_state,
+            read_app_state_envelope,
             write_app_state,
             list_state_backups,
             restore_state_backup,

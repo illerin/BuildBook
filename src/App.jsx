@@ -239,7 +239,7 @@ export default function App() {
     setRestoreError('');
     try {
       const restored = await readFullBackupPackage(file);
-      await saveAppState(restored);
+      await saveAppState(restored, { force: true });
       lastPersistedStateRef.current = persistedStateText(restored);
       setState(restored);
       setLoadError('');

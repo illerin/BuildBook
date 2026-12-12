@@ -7,6 +7,7 @@ import {
   parseCsv,
   parseImportQuantity,
   pickColumn,
+  productUrlKey,
 } from '../src/supplierImport.js';
 
 const rows = parseCsv('Description,Qty Ordered,Product URL\n"Motor, NEMA 17","2 pcs",https://example.test/motor\n"Sensor ""A""",1,\n');
@@ -65,5 +66,51 @@ commonSuggestions.forEach(([name, expectedCategory]) => {
 
 const importItems = createImportItemsFromRows(parseCsv('Description\n"Motor Driver Module"\n'), [], customCategories);
 assert.equal(importItems[0].categoryId, 'custom-motors');
+
+// Parts that are already in the library are set to Skip on a later import.
+assert.equal(
+  productUrlKey('https://www.aliexpress.com/item/1005006123456789.html?spm=a2g0o.order_list&algo_pvid=x'),
+  productUrlKey('https://aliexpress.us/item/1005006123456789.html'),
+);
+assert.notEqual(productUrlKey('https://shop.test/p?id=1'), productUrlKey('https://shop.test/p?id=2'));
+assert.equal(productUrlKey('https://shop.test/p/?utm_source=mail&id=1'), productUrlKey('https://shop.test/p?id=1'));
+
+const libraryParts = [
+  { id: 'part-url', name: 'ESP32 Dev Board', productUrl: 'https://www.aliexpress.com/item/1005006123456789.html', notes: '' },
+  { id: 'part-sku', name: 'Timer IC', productUrl: '', notes: 'Imported SKU: 296-6501-1-ND' },
+  { id: 'part-name', name: 'Terminal Block', productUrl: '', notes: '' },
+  { id: 'part-history', name: 'Renamed Regulator', productUrl: '', notes: '' },
+];
+const earlierBatches = [{
+  items: [
+    { status: 'imported', sku: 'LM7805-ND', productUrl: '', createdPartId: 'part-history' },
+    { status: 'imported', sku: 'GONE-ND', productUrl: '', createdPartId: 'part-deleted' },
+    { status: 'skipped', sku: 'SKIPPED-ND', productUrl: '', createdPartId: '' },
+  ],
+}];
+const repeatItems = createImportItemsFromRows(parseCsv([
+  'Description,SKU,Product URL',
+  'ESP32 board reorder,,https://aliexpress.us/item/1005006123456789.html?spm=other',
+  'NE555 timer,296-6501-1-nd,',
+  'terminal block,,',
+  '5V regulator,LM7805-ND,',
+  'Deleted part,GONE-ND,',
+  'Previously skipped,SKIPPED-ND,',
+  'Terminal Block 5mm,,',
+  'Brand new sensor,,https://shop.test/sensor',
+].join('\n')), libraryParts, customCategories, earlierBatches);
+assert.deepEqual(
+  repeatItems.map((item) => [item.action, item.alreadyImported, item.matchId]),
+  [
+    ['skip', true, 'part-url'],
+    ['skip', true, 'part-sku'],
+    ['skip', true, 'part-name'],
+    ['skip', true, 'part-history'],
+    ['create', false, ''],
+    ['create', false, ''],
+    ['merge', false, 'part-name'],
+    ['create', false, ''],
+  ],
+);
 
 console.log('Supplier import smoke check passed.');

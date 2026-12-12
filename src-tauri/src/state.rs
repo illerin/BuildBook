@@ -143,7 +143,25 @@ pub(crate) fn restore_state_backup(app: tauri::AppHandle, file_name: String) -> 
     serde_json::from_str::<serde_json::Value>(&contents)
         .map_err(|error| format!("State backup is not valid JSON: {error}"))?;
     backup_existing_state(&path);
-    write_app_state(app, contents)
+    write_app_state(app, contents, None).map(|_| ())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AppStateEnvelope {
+    contents: Option<String>,
+    revision: String,
+}
+
+/// The saved state together with the revision a later save must build on.
+#[tauri::command]
+pub(crate) fn read_app_state_envelope(app: tauri::AppHandle) -> Result<AppStateEnvelope, String> {
+    let contents = read_app_state(app)?;
+    let revision = contents
+        .as_deref()
+        .and_then(|contents| crate::state_revision(contents).ok())
+        .unwrap_or_default();
+    Ok(AppStateEnvelope { contents, revision })
 }
 
 #[tauri::command]
@@ -187,18 +205,46 @@ pub(crate) fn write_app_state_inner(app: &tauri::AppHandle, contents: &str) -> R
         file.sync_all()
             .map_err(|error| format!("Could not flush temporary app state: {error}"))?;
     }
-    std::fs::rename(&temp_path, &path)
-        .or_else(|_| {
-            let _ = std::fs::remove_file(&path);
-            std::fs::rename(&temp_path, &path)
-        })
-        .map_err(|error| format!("Could not replace app state: {error}"))
+    // The rename replaces the old file in one step. Another program (antivirus,
+    // a backup tool) can hold the old file open for a moment, so retry rather
+    // than delete it: deleting first would leave no state file if we stopped
+    // in between.
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&temp_path, &path) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+    }
+    let _ = std::fs::remove_file(&temp_path);
+    Err(format!(
+        "Could not replace app state: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    ))
 }
 
 #[tauri::command]
-pub(crate) fn write_app_state(app: tauri::AppHandle, contents: String) -> Result<(), String> {
+pub(crate) fn write_app_state(
+    app: tauri::AppHandle,
+    contents: String,
+    base_revision: Option<String>,
+) -> Result<String, String> {
     let _guard = state_write_lock()
         .lock()
         .map_err(|_| "Could not lock BuildBook state.".to_string())?;
-    write_app_state_inner(&app, &contents)
+    let current = read_app_state(app.clone())?;
+    if let (Some(base), Some(current)) = (base_revision.as_deref(), current.as_deref()) {
+        // Saving on top of data this window has not seen (a browser or paired
+        // device changed it meanwhile) would silently erase that change.
+        if !base.is_empty() && crate::state_revision(current).is_ok_and(|revision| revision != base)
+        {
+            return Err("BuildBook data was changed by another device or browser. The latest data is being loaded; make the change again.".to_string());
+        }
+    }
+    crate::remote_paths::record_local_write(&app, current.as_deref().unwrap_or("{}"), &contents);
+    write_app_state_inner(&app, &contents)?;
+    crate::state_revision(&contents)
 }

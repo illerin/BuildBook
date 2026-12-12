@@ -15,7 +15,16 @@ Host sync model:
 - Pairing codes expire and are rate-limited after repeated bad attempts.
 - Linked file paths belong to the host computer; project exports pack those files as portable local copies.
 
+How access is decided:
+- Whether a visitor counts as "local" is decided from the network connection, not from the address typed into the browser. A request that arrives through a reverse proxy is always treated as remote and must log in.
+- If your reverse proxy does not add forwarding headers (`X-Forwarded-For` or similar), BuildBook cannot tell proxied visitors from local ones. Set web login to apply to all access in that case.
+- Changes are refused unless they come from the BuildBook page itself, so another website open in the same browser cannot change your data.
+- File links that a browser or paired device adds to the shared data are not trusted on the host: the host will not serve those files over the network, will not contact network locations they name, and will not run programs they point to. Linking the file again on the host makes it trusted.
+- The access code in a shared link (`?access=`) is visible to anyone who sees the link. After the first visit the browser keeps it in a cookie instead.
+
 Known limits:
+- The built-in server uses plain HTTP, so the access code, login, and data can be read by anyone able to watch the network. Use a VPN or an HTTPS reverse proxy when that matters.
+- Logging out clears the session in that browser only. To end every session, change the web password.
 - BuildBook is not a multi-user internet service.
 - Reverse proxy authentication or VPN access is still recommended for any access outside the LAN.
 - If you suspect a security issue, report it through the GitHub repository issue tracker or security advisory feature if enabled.

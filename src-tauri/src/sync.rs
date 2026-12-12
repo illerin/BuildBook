@@ -90,6 +90,15 @@ fn normalized_host_url(value: &str) -> Result<String, String> {
     Ok(url)
 }
 
+static SYNC_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Hold while reading, changing, and saving the device settings on the host,
+/// where LAN worker threads and the desktop window change them concurrently.
+/// Not re-entrant: take it once, at the outermost read-modify-write.
+fn sync_config_lock() -> &'static Mutex<()> {
+    SYNC_CONFIG_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn load_sync_config(app: &tauri::AppHandle) -> Result<SyncConfig, String> {
     let path = sync_config_path(app)?;
     if path.is_file() {
@@ -144,6 +153,7 @@ fn read_sync_config(app: tauri::AppHandle) -> Result<SyncConfig, String> {
 
 #[tauri::command]
 fn write_sync_config(app: tauri::AppHandle, config: SyncConfig) -> Result<SyncConfig, String> {
+    let _guard = sync_config_lock().lock().ok();
     save_sync_config(&app, &config)?;
     Ok(config)
 }
@@ -1962,6 +1972,7 @@ fn probe_buildbook_host(url: String, token: String) -> Result<BuildBookHostInfo,
 
 #[tauri::command]
 fn generate_sync_pairing_code(app: tauri::AppHandle) -> Result<SyncConfig, String> {
+    let _guard = sync_config_lock().lock().ok();
     let mut config = load_sync_config(&app)?;
     if config.mode != "host" {
         return Err(
@@ -1980,6 +1991,7 @@ fn generate_sync_pairing_code(app: tauri::AppHandle) -> Result<SyncConfig, Strin
 
 #[tauri::command]
 fn revoke_paired_device(app: tauri::AppHandle, device_id: String) -> Result<SyncConfig, String> {
+    let _guard = sync_config_lock().lock().ok();
     let mut config = load_sync_config(&app)?;
     for device in &mut config.paired_devices {
         if device.device_id == device_id {

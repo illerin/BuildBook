@@ -1,8 +1,10 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { apiHeaders, cachedSyncConfig, cacheSyncConfig, isLanWebClient, isTauri, lanToken } from './runtime.js';
+import { apiHeaders, cachedSyncConfig, cacheSyncConfig, isLanWebClient, isTauri } from './runtime.js';
 
+// The access code travels in an HttpOnly cookie (see ensureAccessCookie in
+// storage.js), not in the URL, so it stays out of history and logs.
 function fileApiUrl(path) {
-  return `/api/files?path=${encodeURIComponent(path)}&access=${encodeURIComponent(lanToken())}`;
+  return `/api/files?path=${encodeURIComponent(path)}`;
 }
 
 export function currentSyncConfig() {

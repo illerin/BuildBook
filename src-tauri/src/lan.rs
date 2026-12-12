@@ -2,6 +2,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 const LAN_REQUEST_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// Longest a single request body may take to arrive, so a client that sends a
+/// few bytes at a time cannot hold a worker indefinitely.
+const LAN_REQUEST_BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 fn decode_url_value(value: &str) -> String {
     let bytes = value.as_bytes();
@@ -133,7 +136,11 @@ fn body_from_request(
         .map(|index| index + 4)
         .unwrap_or(initial.len());
     let mut body = initial.get(header_end..).unwrap_or(&[]).to_vec();
+    let started = std::time::Instant::now();
     while body.len() < length {
+        if started.elapsed() > LAN_REQUEST_BODY_DEADLINE {
+            return Err("Request body took too long to arrive.".to_string());
+        }
         let mut buffer = vec![0; (length - body.len()).min(64 * 1024)];
         match stream.read(&mut buffer) {
             Ok(0) => {
@@ -206,9 +213,13 @@ pub(crate) fn request_body(
             .unwrap_or(initial.len());
         let mut bytes = initial.get(header_end..).unwrap_or(&[]).to_vec();
         let mut buffer = vec![0; 16 * 1024];
+        let started = std::time::Instant::now();
         loop {
             if parse_chunked_body(&bytes).is_ok() {
                 break;
+            }
+            if started.elapsed() > LAN_REQUEST_BODY_DEADLINE {
+                return Err("Request body took too long to arrive.".to_string());
             }
             if bytes.len() > LAN_REQUEST_BODY_LIMIT_BYTES {
                 return Err("Request body is too large.".to_string());
