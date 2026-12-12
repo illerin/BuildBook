@@ -99,10 +99,17 @@ Feature views:
 - `RichTextEditor.jsx`: the note and instruction editor
 - `projectFileHelpers.jsx`: linked-file ownership, downloads, and thumbnails
   shared by the project list and the file tab
-- `PartsView.jsx`: parts library, categories, editor, and details
+- `PartsView.jsx`: parts library list and filters
+- `PartEditor.jsx`: new-part dialog and part editor
+- `PartInfoModal.jsx`: read-only part details and preview image
+- `PartCategories.jsx`: category tree and category manager
 - `ImportsView.jsx`: supplier import batches and review
 - `SearchView.jsx`: cross-workspace search
-- `SettingsView.jsx`: workspace, maintenance, network, and synchronization
+- `SettingsView.jsx`: settings page shell, workspace section, multi-computer
+  setup, and LAN access
+- `SettingsUpdates.jsx`, `SettingsBackup.jsx`, `SettingsStorage.jsx`,
+  `SettingsReset.jsx`, `SettingsWebLogin.jsx`: one settings section each
+- `RevisionSettingsModal.jsx`: tracked-file and revision settings editor
 - `FilePreview.jsx`: file preview selection and rendering
 
 Focused dialogs include `ThemeEditorModal.jsx`, `TemplatePreviewModal.jsx`,
@@ -141,9 +148,10 @@ Apply the compatibility gate in `AGENTS.md` before editing these modules.
 
 ## Rust Backend Structure
 
-`lib.rs` keeps Tauri setup and command registration small. Three implementation
-files share the crate-root namespace so Tauri command symbols and tightly
-coupled LAN/sync helpers remain stable:
+`lib.rs` keeps Tauri setup and command registration small. Three modules hold
+most of the implementation. They are ordinary modules, but each starts with
+`use super::*` and `lib.rs` re-imports them with `use module::*`, so their
+tightly coupled LAN/sync helpers still call each other by bare name:
 
 - `sync.rs`: device configuration, pairing, synchronization, conflict handling,
   host-file operations, discovery, and sync tests
@@ -208,7 +216,8 @@ contents are:
   (`read_app_state_envelope`, `write_app_state`), and no network route serves
   or accepts them. Network writes also cannot change `webAuth` or `lanServer`
   at all (`host_secrets::keep_host_settings`). A sync client is exempt; its
-  state file mirrors its host.
+  state file mirrors its host. The save rules live in `state::StateFiles`,
+  which works on plain paths so they are tested without a running app.
 - `buildbook-remote-paths.json`: paths added to the state by browsers or paired
   devices (untrusted on this computer)
 - `buildbook-revoked-sessions.json`: web sessions ended by logout, until they
@@ -341,7 +350,8 @@ desktop synchronization.
 ## Where to Make Common Changes
 
 - Projects: `ProjectsView.jsx` and the `Project*Tab.jsx` file for the tab
-- Parts and categories: `PartsView.jsx`, `categoryHelpers.js`
+- Parts and categories: `PartsView.jsx`, `PartEditor.jsx`, `PartCategories.jsx`,
+  `categoryHelpers.js`
 - Imports: `ImportsView.jsx`, `supplierImport.js`
 - Settings and network UI: `SettingsView.jsx`
 - Themes: `theme.js`, `ThemeEditorModal.jsx`

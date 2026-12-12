@@ -378,6 +378,11 @@ mod tests {
             if path == "/small" {
                 stream.limit_body(8, Duration::from_millis(300));
             }
+            if path == "/big" {
+                let body = vec![b'x'; 64 * 1024 * 1024];
+                send_response(stream, "200 OK", "application/octet-stream", &body);
+                return;
+            }
             match request_body(stream) {
                 Ok(body) => {
                     let text = format!(
@@ -564,6 +569,32 @@ mod tests {
             .collect::<Vec<_>>();
         let response = exchange(&server, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        drop(stalled);
+    }
+
+    /// On Windows the system accepts a whole response at once, so a client
+    /// that never reads cannot hold a write open. Its connection then counts
+    /// as idle and is closed after the header timeout like any other.
+    #[test]
+    fn a_client_that_stops_reading_is_dropped() {
+        let server = start(ServerLimits {
+            max_connections: 1,
+            header_read_timeout: Duration::from_millis(400),
+            ..ServerLimits::default()
+        });
+        // Asks for a large response and never reads it.
+        let mut stalled = connect(&server);
+        stalled
+            .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        // While it holds the only connection, nobody else gets in.
+        let blocked = exchange(&server, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(blocked.is_empty(), "{blocked}");
+        // Once it has been idle for the limit, its place is freed.
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = exchange(&server, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(after.starts_with("HTTP/1.1 200"), "{after}");
         drop(stalled);
     }
 

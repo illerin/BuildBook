@@ -138,7 +138,7 @@ fn save(file: &std::path::Path, paths: &HashSet<String>) {
     }
 }
 
-fn is_remote_in(file: &std::path::Path, path: &str) -> bool {
+pub(crate) fn is_remote_in(file: &std::path::Path, path: &str) -> bool {
     let normalized = normalize_path_text(path);
     !normalized.is_empty() && load(file).contains(&normalized)
 }
@@ -156,7 +156,7 @@ fn added_paths(old_contents: &str, new_contents: &str) -> HashSet<String> {
         .collect()
 }
 
-fn record_network_write_in(
+pub(crate) fn record_network_write_in(
     file: &std::path::Path,
     old_contents: &str,
     new_contents: &str,
@@ -192,7 +192,11 @@ pub(crate) fn record_network_write(
     }
 }
 
-fn record_local_write_in(file: &std::path::Path, old_contents: &str, new_contents: &str) {
+pub(crate) fn record_local_write_in(
+    file: &std::path::Path,
+    old_contents: &str,
+    new_contents: &str,
+) {
     if !file.is_file() {
         return;
     }
@@ -209,14 +213,6 @@ fn record_local_write_in(file: &std::path::Path, old_contents: &str, new_content
     }
     if paths.len() != before {
         save(file, &paths);
-    }
-}
-
-/// Call before the desktop user's own save replaces the current state: a path
-/// they add on this computer is trusted even if a remote writer once sent it.
-pub(crate) fn record_local_write(app: &tauri::AppHandle, old_contents: &str, new_contents: &str) {
-    if let Ok(file) = remote_paths_file(app) {
-        record_local_write_in(&file, old_contents, new_contents);
     }
 }
 

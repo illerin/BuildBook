@@ -15,9 +15,12 @@ use tauri::{
 mod file_access;
 mod host_secrets;
 mod lan;
+mod lan_server;
+mod local_files;
 mod remote_paths;
 mod state;
 mod storage;
+mod sync;
 mod thumbnails;
 
 use file_access::{
@@ -31,7 +34,7 @@ use lan::{
 use state::{
     list_state_backups, read_app_state, read_app_state_envelope, restore_state_backup,
     state_file_path, state_write_lock, validate_state_contents, write_app_state,
-    write_app_state_inner,
+    write_app_state_inner, StateFiles,
 };
 use storage::{
     canonical_under_roots, cleanup_orphaned_files, delete_managed_files, list_folder_files,
@@ -39,6 +42,10 @@ use storage::{
     DeleteManagedFilesResult, StorageScanRequest,
 };
 use thumbnails::shell_thumbnail_bytes;
+
+use lan_server::*;
+use local_files::*;
+use sync::*;
 
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 const HOST_RETRY_COOLDOWN_SECONDS: u64 = 15;
@@ -177,6 +184,3 @@ fn exit_app(app: tauri::AppHandle) {
 }
 
 // These files share the crate-root namespace so Tauri command names stay stable.
-include!("sync.rs");
-include!("local_files.rs");
-include!("lan_server.rs");

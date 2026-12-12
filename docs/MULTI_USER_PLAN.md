@@ -84,6 +84,10 @@ decide what each person receives and may change.
 - HTTPS. With many people's passwords crossing the network, plain HTTP is no
   longer acceptable. The hyper server makes TLS possible; certificates for a
   LAN address are the hard part.
+  Deferred on 2026-12-12 until multi-user is built: a self-signed certificate
+  makes every phone show a warning, which is not worth it for a single owner
+  on a home network. The other route is a user-supplied certificate for a real
+  domain name.
 
 ## Suggested order
 

@@ -128,6 +128,17 @@ pub(crate) fn store(
     Ok(stored)
 }
 
+/// Removes the secrets from a document without keeping them, for old copies
+/// whose values must not be reused. Returns `None` when there is nothing to
+/// remove or the text is not a workspace document.
+pub(crate) fn remove_from_text(contents: &str) -> Option<String> {
+    let mut state = serde_json::from_str::<Value>(contents).ok()?;
+    if take(&mut state).is_empty() {
+        return None;
+    }
+    serde_json::to_string_pretty(&state).ok()
+}
+
 /// Prepares a workspace document for saving on a host. Returns `None` when it
 /// holds no secrets and can be written as it is. Otherwise the secrets are
 /// moved to the secrets file (filling gaps only) and the cleaned document is

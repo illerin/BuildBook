@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import LinkPartModal from './LinkPartModal';
-import { PartEditor, PartInfoModal, PartPreviewImage } from './PartsView';
+import { PartEditor } from './PartEditor';
+import { PartInfoModal, PartPreviewImage } from './PartInfoModal';
 import { categoryLabel } from './data';
 import { isHostSyncClient } from './desktop';
 import { runWhenIdle } from './idle';

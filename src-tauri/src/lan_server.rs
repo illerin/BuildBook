@@ -1,18 +1,68 @@
-fn lan_mutex() -> &'static Mutex<Option<LanServerHandle>> {
+//! The LAN web server: access rules and the routes it serves.
+
+use super::*;
+
+pub(crate) fn lan_mutex() -> &'static Mutex<Option<LanServerHandle>> {
     LAN_SERVER.get_or_init(|| Mutex::new(None))
 }
 
-fn local_lan_ip() -> String {
-    std::net::UdpSocket::bind("0.0.0.0:0")
+/// How likely an address is to be the one other devices on the home or office
+/// network can reach. VPNs commonly hand out 10.x or 100.64.x addresses and
+/// virtual adapters (Hyper-V, WSL, Docker) 172.16-31.x, so those rank lower.
+pub(crate) fn lan_address_rank(ip: std::net::Ipv4Addr) -> u8 {
+    let [a, b, ..] = ip.octets();
+    match (a, b) {
+        (192, 168) => 4,
+        (10, _) => 3,
+        (172, 16..=31) => 2,
+        _ if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() => 0,
+        _ => 1,
+    }
+}
+
+/// Picks the address to show for this computer. `routed` is the adapter the
+/// system would use to reach the internet, which with a VPN connected is the
+/// VPN; it wins only when nothing ranks higher.
+pub(crate) fn choose_lan_ip(
+    routed: Option<std::net::Ipv4Addr>,
+    adapters: &[std::net::Ipv4Addr],
+) -> std::net::Ipv4Addr {
+    let mut best = routed.unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+    for candidate in adapters {
+        if lan_address_rank(*candidate) > lan_address_rank(best) {
+            best = *candidate;
+        }
+    }
+    best
+}
+
+pub(crate) fn local_lan_ip() -> String {
+    let routed = std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
+            // Connecting a UDP socket sends nothing; it only selects a route.
             let _ = socket.connect("8.8.8.8:80");
             socket.local_addr()
         })
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
+        .ok()
+        .and_then(|address| match address.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        });
+    // Looking up this computer's own name lists the addresses of its adapters.
+    let adapters = std::env::var("COMPUTERNAME")
+        .ok()
+        .and_then(|name| (name.as_str(), 0).to_socket_addrs().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|address| match address.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect::<Vec<_>>();
+    choose_lan_ip(routed, &adapters).to_string()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         output.push_str(&format!("{byte:02x}"));
@@ -20,13 +70,13 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex_encode(&hasher.finalize())
 }
 
-fn password_hash(password: &str, auth: &WebAuthConfig) -> String {
+pub(crate) fn password_hash(password: &str, auth: &WebAuthConfig) -> String {
     if auth.password_algorithm.as_deref() == Some("pbkdf2-sha256") {
         let iterations = auth
             .password_iterations
@@ -44,14 +94,14 @@ fn password_hash(password: &str, auth: &WebAuthConfig) -> String {
     sha256_hex(&format!("{}\0{password}", auth.password_salt))
 }
 
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
 }
 
-fn host_without_port(headers: &str) -> String {
+pub(crate) fn host_without_port(headers: &str) -> String {
     let host = header_value(headers, "host").to_lowercase();
     if host.starts_with('[') {
         return host
@@ -69,11 +119,11 @@ thread_local! {
     static REQUEST_PEER: std::cell::Cell<Option<IpAddr>> = const { std::cell::Cell::new(None) };
 }
 
-fn set_request_peer(peer: IpAddr) {
+pub(crate) fn set_request_peer(peer: IpAddr) {
     REQUEST_PEER.with(|cell| cell.set(Some(peer)));
 }
 
-fn ip_is_local_or_private(ip: IpAddr) -> bool {
+pub(crate) fn ip_is_local_or_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(value) => {
             let octets = value.octets();
@@ -89,14 +139,14 @@ fn ip_is_local_or_private(ip: IpAddr) -> bool {
     }
 }
 
-fn request_peer_is_local_or_private() -> bool {
+pub(crate) fn request_peer_is_local_or_private() -> bool {
     REQUEST_PEER
         .with(|cell| cell.get())
         .is_some_and(ip_is_local_or_private)
 }
 
 /// A reverse proxy connects from a local address on behalf of a remote visitor.
-fn request_was_forwarded(headers: &str) -> bool {
+pub(crate) fn request_was_forwarded(headers: &str) -> bool {
     [
         "x-forwarded-for",
         "x-forwarded-host",
@@ -113,13 +163,13 @@ fn request_was_forwarded(headers: &str) -> bool {
 /// The Host header is chosen by the client, so it can only narrow this down:
 /// the connection itself must come from a local address and must not have
 /// passed through a proxy.
-fn request_is_local_or_private(headers: &str) -> bool {
+pub(crate) fn request_is_local_or_private(headers: &str) -> bool {
     request_peer_is_local_or_private()
         && !request_was_forwarded(headers)
         && host_header_is_local_or_private(headers)
 }
 
-fn secure_eq(left: &str, right: &str) -> bool {
+pub(crate) fn secure_eq(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     let mut difference = left.len() ^ right.len();
     for index in 0..left.len().max(right.len()) {
@@ -130,12 +180,12 @@ fn secure_eq(left: &str, right: &str) -> bool {
     difference == 0
 }
 
-fn route_matches(path: &str, route: &str) -> bool {
+pub(crate) fn route_matches(path: &str, route: &str) -> bool {
     path.strip_prefix(route)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('?') || rest.starts_with('/'))
 }
 
-fn host_header_is_local_or_private(headers: &str) -> bool {
+pub(crate) fn host_header_is_local_or_private(headers: &str) -> bool {
     let host = host_without_port(headers);
     if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
         return true;
@@ -154,7 +204,7 @@ fn host_header_is_local_or_private(headers: &str) -> bool {
     false
 }
 
-fn host_matches_allowed_entry(host: &str, entry: &str) -> bool {
+pub(crate) fn host_matches_allowed_entry(host: &str, entry: &str) -> bool {
     let clean = entry
         .trim()
         .trim_start_matches("https://")
@@ -175,7 +225,7 @@ fn host_matches_allowed_entry(host: &str, entry: &str) -> bool {
     host == clean
 }
 
-fn host_is_allowed(auth: &WebAuthConfig, headers: &str) -> bool {
+pub(crate) fn host_is_allowed(auth: &WebAuthConfig, headers: &str) -> bool {
     if !auth.enabled || request_is_local_or_private(headers) {
         return true;
     }
@@ -189,7 +239,7 @@ fn host_is_allowed(auth: &WebAuthConfig, headers: &str) -> bool {
         .any(|entry| host_matches_allowed_entry(&host, entry))
 }
 
-fn request_is_https(headers: &str) -> bool {
+pub(crate) fn request_is_https(headers: &str) -> bool {
     // Only a proxy on this computer or network is believed about the scheme.
     if !request_peer_is_local_or_private() {
         return false;
@@ -203,16 +253,16 @@ fn request_is_https(headers: &str) -> bool {
             .any(|value| value.trim() == "proto=https")
 }
 
-fn request_has_app_header(headers: &str) -> bool {
+pub(crate) fn request_has_app_header(headers: &str) -> bool {
     header_value(headers, "x-buildbook-request") == "1"
         || !header_value(headers, "x-buildbook-token").is_empty()
 }
 
-fn method_requires_csrf_header(method: &str) -> bool {
+pub(crate) fn method_requires_csrf_header(method: &str) -> bool {
     !matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
-fn session_signature(auth: &WebAuthConfig, expires: u64, session_id: &str) -> String {
+pub(crate) fn session_signature(auth: &WebAuthConfig, expires: u64, session_id: &str) -> String {
     use hmac::{Hmac, Mac};
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(auth.session_secret.as_bytes()) else {
         return String::new();
@@ -227,7 +277,7 @@ fn session_signature(auth: &WebAuthConfig, expires: u64, session_id: &str) -> St
     hex_encode(&mac.finalize().into_bytes())
 }
 
-fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
+pub(crate) fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
     if !auth.enabled {
         return false;
     }
@@ -242,7 +292,7 @@ fn web_auth_requires_login(auth: &WebAuthConfig, headers: &str) -> bool {
 
 /// The session cookie is `expires.session_id.signature`. Returns the id and
 /// expiry of a cookie that is correctly signed and not expired.
-fn signed_web_session(auth: &WebAuthConfig, headers: &str) -> Option<(String, u64)> {
+pub(crate) fn signed_web_session(auth: &WebAuthConfig, headers: &str) -> Option<(String, u64)> {
     let value = cookie_value(headers, "buildbook_session");
     let mut parts = value.splitn(3, '.');
     let expires = parts.next()?.parse::<u64>().ok()?;
@@ -256,21 +306,23 @@ fn signed_web_session(auth: &WebAuthConfig, headers: &str) -> Option<(String, u6
     .then(|| (session_id.to_string(), expires))
 }
 
-fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
-    signed_web_session(auth, headers).is_some_and(|(session_id, _)| !session_is_revoked(&session_id))
+pub(crate) fn request_has_web_session(auth: &WebAuthConfig, headers: &str) -> bool {
+    signed_web_session(auth, headers)
+        .is_some_and(|(session_id, _)| !session_is_revoked(&session_id))
 }
 
 /// Sessions ended by logout, by id, until they would have expired anyway. Kept
 /// on disk so a logged-out cookie stays dead after BuildBook restarts.
-static REVOKED_SESSIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-static REVOKED_SESSIONS_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+pub(crate) static REVOKED_SESSIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+pub(crate) static REVOKED_SESSIONS_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
 
-fn revoked_sessions() -> &'static Mutex<HashMap<String, u64>> {
+pub(crate) fn revoked_sessions() -> &'static Mutex<HashMap<String, u64>> {
     REVOKED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_revoked_sessions(app: &tauri::AppHandle) {
-    let Ok(file) = sync_config_path(app).map(|path| path.with_file_name("buildbook-revoked-sessions.json"))
+pub(crate) fn load_revoked_sessions(app: &tauri::AppHandle) {
+    let Ok(file) =
+        sync_config_path(app).map(|path| path.with_file_name("buildbook-revoked-sessions.json"))
     else {
         return;
     };
@@ -286,14 +338,14 @@ fn load_revoked_sessions(app: &tauri::AppHandle) {
     }
 }
 
-fn session_is_revoked(session_id: &str) -> bool {
+pub(crate) fn session_is_revoked(session_id: &str) -> bool {
     revoked_sessions()
         .lock()
         .map(|sessions| sessions.contains_key(session_id))
         .unwrap_or(true)
 }
 
-fn revoke_session(session_id: String, expires: u64) {
+pub(crate) fn revoke_session(session_id: String, expires: u64) {
     let Ok(mut sessions) = revoked_sessions().lock() else {
         return;
     };
@@ -307,9 +359,9 @@ fn revoke_session(session_id: String, expires: u64) {
     }
 }
 
-const ACCESS_COOKIE: &str = "buildbook_access";
+pub(crate) const ACCESS_COOKIE: &str = "buildbook_access";
 
-fn request_token_matches(path: &str, headers: &str, expected: &str) -> bool {
+pub(crate) fn request_token_matches(path: &str, headers: &str, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
@@ -324,7 +376,11 @@ fn request_token_matches(path: &str, headers: &str, expected: &str) -> bool {
 
 /// Rule for a person using the browser app: access code, web login, and the
 /// app header on any change.
-fn browser_access_error(method: &str, path: &str, headers: &str) -> Option<&'static str> {
+pub(crate) fn browser_access_error(
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> Option<&'static str> {
     let (expected, require_token, web_auth) = lan_mutex()
         .lock()
         .ok()
@@ -344,8 +400,7 @@ fn browser_access_error(method: &str, path: &str, headers: &str) -> Option<&'sta
     if require_token && !request_token_matches(path, headers, &expected) {
         return Some("BuildBook access code is required.");
     }
-    if web_auth_requires_login(&web_auth, headers) && !request_has_web_session(&web_auth, headers)
-    {
+    if web_auth_requires_login(&web_auth, headers) && !request_has_web_session(&web_auth, headers) {
         return Some("BuildBook login is required.");
     }
     // Cookies and open access are sent by the browser on its own, so every
@@ -357,23 +412,24 @@ fn browser_access_error(method: &str, path: &str, headers: &str) -> Option<&'sta
 }
 
 #[derive(Clone, Copy)]
-struct WebLoginAttempt {
-    failed_attempts: u32,
-    locked_until: u64,
-    last_attempt: u64,
+pub(crate) struct WebLoginAttempt {
+    pub(crate) failed_attempts: u32,
+    pub(crate) locked_until: u64,
+    pub(crate) last_attempt: u64,
 }
 
-static WEB_LOGIN_ATTEMPTS: OnceLock<Mutex<HashMap<String, WebLoginAttempt>>> = OnceLock::new();
+pub(crate) static WEB_LOGIN_ATTEMPTS: OnceLock<Mutex<HashMap<String, WebLoginAttempt>>> =
+    OnceLock::new();
 
-fn web_login_attempts() -> &'static Mutex<HashMap<String, WebLoginAttempt>> {
+pub(crate) fn web_login_attempts() -> &'static Mutex<HashMap<String, WebLoginAttempt>> {
     WEB_LOGIN_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn login_source(stream: &LanStream) -> String {
+pub(crate) fn login_source(stream: &LanStream) -> String {
     stream.peer_ip().to_string()
 }
 
-fn web_login_locked(source: &str) -> bool {
+pub(crate) fn web_login_locked(source: &str) -> bool {
     let now = now_seconds();
     let Ok(mut attempts) = web_login_attempts().lock() else {
         return true;
@@ -384,7 +440,7 @@ fn web_login_locked(source: &str) -> bool {
         .is_some_and(|attempt| attempt.locked_until > now)
 }
 
-fn record_web_login_failure(source: &str) {
+pub(crate) fn record_web_login_failure(source: &str) {
     let now = now_seconds();
     let Ok(mut attempts) = web_login_attempts().lock() else {
         return;
@@ -393,11 +449,13 @@ fn record_web_login_failure(source: &str) {
     if attempts.len() >= 1024 && !attempts.contains_key(source) {
         return;
     }
-    let attempt = attempts.entry(source.to_string()).or_insert(WebLoginAttempt {
-        failed_attempts: 0,
-        locked_until: 0,
-        last_attempt: now,
-    });
+    let attempt = attempts
+        .entry(source.to_string())
+        .or_insert(WebLoginAttempt {
+            failed_attempts: 0,
+            locked_until: 0,
+            last_attempt: now,
+        });
     attempt.failed_attempts = attempt.failed_attempts.saturating_add(1);
     attempt.last_attempt = now;
     if attempt.failed_attempts >= 5 {
@@ -406,14 +464,14 @@ fn record_web_login_failure(source: &str) {
     }
 }
 
-fn clear_web_login_failures(source: &str) {
+pub(crate) fn clear_web_login_failures(source: &str) {
     if let Ok(mut attempts) = web_login_attempts().lock() {
         attempts.remove(source);
     }
 }
 
 /// Rule for a paired device: its id and token must match an approved device.
-fn paired_device_error(
+pub(crate) fn paired_device_error(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
@@ -453,7 +511,7 @@ fn paired_device_error(
 /// Who a route is for. Every route names one of these and calls
 /// `require_access`; the rules for each live in one place below.
 #[derive(Clone, Copy)]
-enum Access {
+pub(crate) enum Access {
     /// Anyone holding the access code, when one is required. No login.
     AccessCode,
     /// A person using the browser app.
@@ -464,14 +522,14 @@ enum Access {
     DeviceOrBrowser,
 }
 
-fn request_names_a_device(path: &str, headers: &str) -> bool {
+pub(crate) fn request_names_a_device(path: &str, headers: &str) -> bool {
     !query_value(path, "deviceToken").trim().is_empty()
         || !header_value(headers, "X-BuildBook-Device-Token")
             .trim()
             .is_empty()
 }
 
-fn access_error(
+pub(crate) fn access_error(
     app: &tauri::AppHandle,
     access: Access,
     method: &str,
@@ -499,7 +557,7 @@ fn access_error(
 
 /// Checks the caller against the route's access class and answers 401 if it
 /// fails. Returns whether the route may go on.
-fn require_access(
+pub(crate) fn require_access(
     app: &tauri::AppHandle,
     access: Access,
     method: &str,
@@ -522,7 +580,7 @@ fn require_access(
 }
 
 /// Rule for the access code alone.
-fn access_code_error(path: &str, headers: &str) -> Option<&'static str> {
+pub(crate) fn access_code_error(path: &str, headers: &str) -> Option<&'static str> {
     let (expected, require_token) = lan_mutex()
         .lock()
         .ok()
@@ -544,7 +602,7 @@ fn access_code_error(path: &str, headers: &str) -> Option<&'static str> {
     None
 }
 
-fn blocked_public_fetch_ip(ip: IpAddr) -> bool {
+pub(crate) fn blocked_public_fetch_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(value) => {
             let octets = value.octets();
@@ -569,13 +627,13 @@ fn blocked_public_fetch_ip(ip: IpAddr) -> bool {
     }
 }
 
-struct ValidatedPublicWebUrl {
-    url: String,
-    hostname: Option<String>,
-    addresses: Vec<SocketAddr>,
+pub(crate) struct ValidatedPublicWebUrl {
+    pub(crate) url: String,
+    pub(crate) hostname: Option<String>,
+    pub(crate) addresses: Vec<SocketAddr>,
 }
 
-fn validate_public_web_url(url: &str) -> Result<ValidatedPublicWebUrl, String> {
+pub(crate) fn validate_public_web_url(url: &str) -> Result<ValidatedPublicWebUrl, String> {
     let trimmed = url.trim();
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| "Paste a public http or https product link.".to_string())?;
@@ -623,17 +681,20 @@ fn validate_public_web_url(url: &str) -> Result<ValidatedPublicWebUrl, String> {
     })
 }
 
-type StatePathCache = Option<(std::time::SystemTime, u64, Arc<HashSet<String>>)>;
+pub(crate) type StatePathCache = Option<(std::time::SystemTime, u64, Arc<HashSet<String>>)>;
 
-static STATE_PATH_CACHE: OnceLock<Mutex<StatePathCache>> = OnceLock::new();
+pub(crate) static STATE_PATH_CACHE: OnceLock<Mutex<StatePathCache>> = OnceLock::new();
 
 /// Normalized file paths referenced by the saved state, re-read only when the
 /// state file changes.
-fn state_referenced_paths(app: &tauri::AppHandle) -> Option<Arc<HashSet<String>>> {
+pub(crate) fn state_referenced_paths(app: &tauri::AppHandle) -> Option<Arc<HashSet<String>>> {
     let state_path = state_file_path(app).ok()?;
     let metadata = std::fs::metadata(&state_path).ok()?;
     let stamp = (metadata.modified().ok()?, metadata.len());
-    let mut cache = STATE_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    let mut cache = STATE_PATH_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()?;
     if let Some((modified, length, paths)) = cache.as_ref() {
         if (*modified, *length) == stamp {
             return Some(paths.clone());
@@ -646,9 +707,8 @@ fn state_referenced_paths(app: &tauri::AppHandle) -> Option<Arc<HashSet<String>>
     Some(paths)
 }
 
-/// Managed storage roots as written and as resolved, for text comparison.
-fn managed_root_spellings(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
-    let roots = storage_roots(app).unwrap_or_default();
+/// Storage roots as written and as resolved, for text comparison.
+pub(crate) fn root_spellings(roots: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     let resolved = roots
         .iter()
         .filter_map(|root| std::fs::canonicalize(root).ok())
@@ -656,42 +716,61 @@ fn managed_root_spellings(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
     roots.into_iter().chain(resolved).collect()
 }
 
-/// The request path is compared as text first, so a path that is not allowed
-/// (including a network location) is never looked up on the filesystem.
-fn file_api_path_allowed(app: &tauri::AppHandle, path: &str) -> bool {
+pub(crate) fn managed_root_spellings(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    root_spellings(storage_roots(app).unwrap_or_default())
+}
+
+/// The rule for which files the file API serves. The request path is compared
+/// as text first, so a path that is not allowed (including a network location)
+/// is never looked up on the filesystem.
+pub(crate) fn file_path_allowed(
+    path: &str,
+    managed_roots: &[std::path::PathBuf],
+    referenced: impl FnOnce() -> Option<Arc<HashSet<String>>>,
+    remote_paths_file: &std::path::Path,
+) -> bool {
     let normalized = remote_paths::normalize_path_text(path);
     if normalized.is_empty() {
         return false;
     }
-    if remote_paths::lexically_under(&normalized, &managed_root_spellings(app)) {
-        return storage_roots(app)
-            .ok()
-            .and_then(|roots| canonical_under_roots(path, &roots))
-            .is_some();
+    if remote_paths::lexically_under(&normalized, &root_spellings(managed_roots.to_vec())) {
+        return canonical_under_roots(path, managed_roots).is_some();
     }
     // A linked file outside managed storage is served only when the desktop
     // user of this computer linked it, not when a remote writer named it.
-    state_referenced_paths(app).is_some_and(|paths| paths.contains(&normalized))
-        && !remote_paths::is_remote(app, path)
+    referenced().is_some_and(|paths| paths.contains(&normalized))
+        && !remote_paths::is_remote_in(remote_paths_file, path)
+}
+
+pub(crate) fn file_api_path_allowed(app: &tauri::AppHandle, path: &str) -> bool {
+    let Ok(remote_paths_file) = remote_paths::remote_paths_file(app) else {
+        return false;
+    };
+    file_path_allowed(
+        path,
+        &storage_roots(app).unwrap_or_default(),
+        || state_referenced_paths(app),
+        &remote_paths_file,
+    )
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WebLoginRequest {
-    username: String,
-    password: String,
+pub(crate) struct WebLoginRequest {
+    pub(crate) username: String,
+    pub(crate) password: String,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WebAuthStatus {
-    login_enabled: bool,
-    login_required: bool,
-    authenticated: bool,
-    username: String,
+pub(crate) struct WebAuthStatus {
+    pub(crate) login_enabled: bool,
+    pub(crate) login_required: bool,
+    pub(crate) authenticated: bool,
+    pub(crate) username: String,
 }
 
-fn find_index_html(root: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
+pub(crate) fn find_index_html(root: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
     let direct = root.join("index.html");
     if direct.is_file() {
         return Some(root.to_path_buf());
@@ -712,7 +791,7 @@ fn find_index_html(root: &std::path::Path, depth: usize) -> Option<std::path::Pa
     None
 }
 
-fn dist_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+pub(crate) fn dist_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     let resource_root = app.path().resource_dir().ok();
     let resource_dist = resource_root.as_ref().map(|path| path.join("dist"));
     let current_dist = std::env::current_dir().ok().map(|path| path.join("dist"));
@@ -740,7 +819,7 @@ fn dist_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     .find(|path| path.join("index.html").is_file())
 }
 
-fn current_web_auth() -> WebAuthConfig {
+pub(crate) fn current_web_auth() -> WebAuthConfig {
     lan_mutex()
         .lock()
         .ok()
@@ -748,7 +827,7 @@ fn current_web_auth() -> WebAuthConfig {
         .unwrap_or_default()
 }
 
-fn send_web_auth_status(stream: &mut LanStream, headers: &str) {
+pub(crate) fn send_web_auth_status(stream: &mut LanStream, headers: &str) {
     let auth = current_web_auth();
     let status = WebAuthStatus {
         login_enabled: auth.enabled,
@@ -772,9 +851,15 @@ fn send_web_auth_status(stream: &mut LanStream, headers: &str) {
     let presented = header_value(headers, "X-BuildBook-Token");
     if !token.is_empty()
         && secure_eq(&presented, &token)
-        && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
     {
-        let secure = if request_is_https(headers) { "; Secure" } else { "" };
+        let secure = if request_is_https(headers) {
+            "; Secure"
+        } else {
+            ""
+        };
         extra.push(format!(
             "Set-Cookie: {ACCESS_COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict{secure}"
         ));
@@ -788,11 +873,11 @@ fn send_web_auth_status(stream: &mut LanStream, headers: &str) {
     );
 }
 
-const PASSWORD_ALGORITHM: &str = "pbkdf2-sha256";
-const PASSWORD_ITERATIONS: u32 = 210_000;
+pub(crate) const PASSWORD_ALGORITHM: &str = "pbkdf2-sha256";
+pub(crate) const PASSWORD_ITERATIONS: u32 = 210_000;
 
 /// The same settings with the password stored under the current algorithm.
-fn rehashed_web_auth(auth: &WebAuthConfig, password: &str) -> WebAuthConfig {
+pub(crate) fn rehashed_web_auth(auth: &WebAuthConfig, password: &str) -> WebAuthConfig {
     let mut upgraded = auth.clone();
     upgraded.password_salt = generated_secret("web-password-salt")[..32].to_string();
     upgraded.password_algorithm = Some(PASSWORD_ALGORITHM.to_string());
@@ -805,7 +890,7 @@ fn rehashed_web_auth(auth: &WebAuthConfig, password: &str) -> WebAuthConfig {
 /// SHA-256 pass. The first correct login is the only moment the password is
 /// known, so it is re-stored then under the current algorithm. Returns the
 /// settings now in force (unchanged if the upgrade could not be saved).
-fn upgrade_legacy_password(
+pub(crate) fn upgrade_legacy_password(
     app: &tauri::AppHandle,
     auth: WebAuthConfig,
     password: &str,
@@ -863,7 +948,7 @@ fn upgrade_legacy_password(
     upgraded
 }
 
-fn handle_web_login(
+pub(crate) fn handle_web_login(
     app: &tauri::AppHandle,
     stream: &mut LanStream,
     body: &[u8],
@@ -956,7 +1041,7 @@ fn handle_web_login(
     );
 }
 
-fn handle_web_logout(stream: &mut LanStream, headers: &str) {
+pub(crate) fn handle_web_logout(stream: &mut LanStream, headers: &str) {
     // Only a validly signed cookie is recorded, so the list cannot be filled
     // with made-up ids.
     if let Some((session_id, expires)) = signed_web_session(&current_web_auth(), headers) {
@@ -971,7 +1056,7 @@ fn handle_web_logout(stream: &mut LanStream, headers: &str) {
     );
 }
 
-fn current_lan_url() -> String {
+pub(crate) fn current_lan_url() -> String {
     lan_mutex()
         .lock()
         .ok()
@@ -979,7 +1064,7 @@ fn current_lan_url() -> String {
         .unwrap_or_default()
 }
 
-fn request_body_or_bad_request(stream: &mut LanStream) -> Option<Vec<u8>> {
+pub(crate) fn request_body_or_bad_request(stream: &mut LanStream) -> Option<Vec<u8>> {
     match request_body(stream) {
         Ok(body) => Some(body),
         Err(error) => {
@@ -995,10 +1080,11 @@ fn request_body_or_bad_request(stream: &mut LanStream) -> Option<Vec<u8>> {
 }
 
 /// Body limits for callers that have not proved access yet.
-const UNAUTHENTICATED_BODY_LIMIT_BYTES: usize = 64 * 1024;
-const UNAUTHENTICATED_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const UNAUTHENTICATED_BODY_LIMIT_BYTES: usize = 64 * 1024;
+pub(crate) const UNAUTHENTICATED_BODY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
 
-fn handle_lan_info_routes(
+pub(crate) fn handle_lan_info_routes(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
@@ -1039,7 +1125,7 @@ fn handle_lan_info_routes(
     false
 }
 
-fn handle_web_session_routes(
+pub(crate) fn handle_web_session_routes(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1057,7 +1143,10 @@ fn handle_web_session_routes(
                 );
                 return true;
             }
-            stream.limit_body(UNAUTHENTICATED_BODY_LIMIT_BYTES, UNAUTHENTICATED_BODY_TIMEOUT);
+            stream.limit_body(
+                UNAUTHENTICATED_BODY_LIMIT_BYTES,
+                UNAUTHENTICATED_BODY_TIMEOUT,
+            );
             let Some(body) = request_body_or_bad_request(stream) else {
                 return true;
             };
@@ -1087,7 +1176,7 @@ fn handle_web_session_routes(
     false
 }
 
-fn handle_lan_sync_pair_route(
+pub(crate) fn handle_lan_sync_pair_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1101,7 +1190,10 @@ fn handle_lan_sync_pair_route(
         return true;
     }
     // Read the body before taking the lock so a slow sender cannot hold it.
-    stream.limit_body(UNAUTHENTICATED_BODY_LIMIT_BYTES, UNAUTHENTICATED_BODY_TIMEOUT);
+    stream.limit_body(
+        UNAUTHENTICATED_BODY_LIMIT_BYTES,
+        UNAUTHENTICATED_BODY_TIMEOUT,
+    );
     let Some(body) = request_body_or_bad_request(stream) else {
         return true;
     };
@@ -1213,7 +1305,7 @@ fn handle_lan_sync_pair_route(
     true
 }
 
-fn send_method_not_allowed(stream: &mut LanStream) {
+pub(crate) fn send_method_not_allowed(stream: &mut LanStream) {
     send_response(
         stream,
         "405 Method Not Allowed",
@@ -1222,7 +1314,7 @@ fn send_method_not_allowed(stream: &mut LanStream) {
     );
 }
 
-fn handle_lan_sync_checkout_route(
+pub(crate) fn handle_lan_sync_checkout_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1274,7 +1366,7 @@ fn handle_lan_sync_checkout_route(
     true
 }
 
-fn ensure_host_sync_route(
+pub(crate) fn ensure_host_sync_route(
     app: &tauri::AppHandle,
     path: &str,
     headers: &str,
@@ -1296,7 +1388,7 @@ fn ensure_host_sync_route(
     true
 }
 
-fn handle_lan_sync_revision_route(
+pub(crate) fn handle_lan_sync_revision_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1339,7 +1431,7 @@ fn handle_lan_sync_revision_route(
     true
 }
 
-fn handle_lan_sync_state_route(
+pub(crate) fn handle_lan_sync_state_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1500,7 +1592,7 @@ fn handle_lan_sync_state_route(
     true
 }
 
-fn handle_lan_state_route(
+pub(crate) fn handle_lan_state_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1556,24 +1648,11 @@ fn handle_lan_state_route(
             let _guard = state_write_lock()
                 .lock()
                 .map_err(|_| "Could not lock BuildBook state.".to_string())?;
-            let current = read_app_state(app.clone())?.unwrap_or_else(|| "{}".to_string());
-            // A browser saving on top of data it has not seen would silently
-            // erase someone else's edits, so it must name what it started from.
-            if !base_revision.is_empty()
-                && base_revision != state_revision(&current).unwrap_or_default()
-            {
-                return Ok(Err(STATE_CHANGED_MESSAGE.to_string()));
-            }
-            // A browser edits the workspace, never who may reach the host.
-            let contents = host_secrets::keep_host_settings_text(&current, contents)?;
-            remote_paths::record_network_write(
-                app,
-                &current,
-                &contents,
+            StateFiles::for_app(app)?.save_from_network(
+                contents,
+                &base_revision,
                 &managed_root_spellings(app),
-            );
-            write_app_state_inner(app, &contents)?;
-            Ok(Ok(state_revision(&contents).unwrap_or_default()))
+            )
         })();
         match result {
             Ok(Ok(revision)) => send_response(
@@ -1602,7 +1681,7 @@ fn handle_lan_state_route(
     false
 }
 
-fn handle_lan_file_route(
+pub(crate) fn handle_lan_file_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1730,7 +1809,7 @@ fn handle_lan_file_route(
     false
 }
 
-fn handle_lan_download_url_route(
+pub(crate) fn handle_lan_download_url_route(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1770,7 +1849,7 @@ fn handle_lan_download_url_route(
     false
 }
 
-fn handle_lan_storage_routes(
+pub(crate) fn handle_lan_storage_routes(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1839,7 +1918,7 @@ fn handle_lan_storage_routes(
     false
 }
 
-fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut LanStream) {
+pub(crate) fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut LanStream) {
     let browser_enabled = lan_mutex()
         .lock()
         .ok()
@@ -1886,11 +1965,16 @@ fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut Lan
             "200 OK",
             content_type(file_path.to_string_lossy().as_ref()),
             &bytes,
-            &[if file_path.extension().is_some_and(|extension| extension != "html") {
-                "Cache-Control: public, max-age=31536000, immutable".to_string()
-            } else {
-                "Cache-Control: no-cache".to_string()
-            }],
+            &[
+                if file_path
+                    .extension()
+                    .is_some_and(|extension| extension != "html")
+                {
+                    "Cache-Control: public, max-age=31536000, immutable".to_string()
+                } else {
+                    "Cache-Control: no-cache".to_string()
+                },
+            ],
         ),
         Err(_) => send_response(
             stream,
@@ -1901,7 +1985,7 @@ fn serve_lan_static_request(app: &tauri::AppHandle, path: &str, stream: &mut Lan
     }
 }
 
-fn serve_lan_request(
+pub(crate) fn serve_lan_request(
     app: &tauri::AppHandle,
     method: &str,
     path: &str,
@@ -1964,11 +2048,11 @@ fn serve_lan_request(
 }
 
 /// Wrong pairing codes, from any mix of sources, before the code is withdrawn.
-const PAIRING_CODE_FAILURE_LIMIT: u32 = 30;
-const STATE_CHANGED_MESSAGE: &str = "BuildBook data was changed somewhere else since this page loaded it. Reload to get the latest data, then make the change again.";
+pub(crate) const PAIRING_CODE_FAILURE_LIMIT: u32 = 30;
+pub(crate) const STATE_CHANGED_MESSAGE: &str = "BuildBook data was changed somewhere else since this page loaded it. Reload to get the latest data, then make the change again.";
 
 #[tauri::command]
-fn start_lan_server(
+pub(crate) fn start_lan_server(
     app: tauri::AppHandle,
     port: u16,
     token: String,
@@ -2084,7 +2168,7 @@ fn start_lan_server(
 }
 
 #[tauri::command]
-fn stop_lan_server() -> Result<LanServerInfo, String> {
+pub(crate) fn stop_lan_server() -> Result<LanServerInfo, String> {
     let mut guard = lan_mutex()
         .lock()
         .map_err(|_| "Could not lock LAN server state.".to_string())?;
@@ -2105,7 +2189,7 @@ fn stop_lan_server() -> Result<LanServerInfo, String> {
 }
 
 #[tauri::command]
-fn lan_server_status() -> Result<LanServerInfo, String> {
+pub(crate) fn lan_server_status() -> Result<LanServerInfo, String> {
     let guard = lan_mutex()
         .lock()
         .map_err(|_| "Could not lock LAN server state.".to_string())?;
@@ -2196,8 +2280,7 @@ mod lan_server_tests {
             "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-a.{}",
             session_signature(&config, expires, "id-a")
         );
-        let forged =
-            format!("GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-a.deadbeef");
+        let forged = format!("GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-a.deadbeef");
         // A signature made for one session id does not validate another.
         let swapped = format!(
             "GET / HTTP/1.1\r\nCookie: buildbook_session={expires}.id-b.{}",
@@ -2210,14 +2293,11 @@ mod lan_server_tests {
 
     /// Installs a running-server configuration for one test. Tests that use
     /// it share the global server slot, so they run one at a time.
-    fn with_server(
-        require_token: bool,
-        web_auth: WebAuthConfig,
-        peer: &str,
-        check: impl FnOnce(),
-    ) {
+    fn with_server(require_token: bool, web_auth: WebAuthConfig, peer: &str, check: impl FnOnce()) {
         static SERIAL: Mutex<()> = Mutex::new(());
-        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *lan_mutex().lock().unwrap() = Some(LanServerHandle {
             port: 8787,
             url: "http://192.168.1.20:8787/".to_string(),
@@ -2253,7 +2333,9 @@ mod lan_server_tests {
             let cookie = request(&["Cookie: other=1; buildbook_access=correct-token"]);
             assert!(browser_access_error("GET", "/api/files?path=x", &cookie).is_none());
 
-            assert!(browser_access_error("GET", "/api/state?access=correct-token", &none).is_none());
+            assert!(
+                browser_access_error("GET", "/api/state?access=correct-token", &none).is_none()
+            );
 
             let wrong = request(&["X-BuildBook-Token: correct-toke"]);
             assert!(browser_access_error("GET", "/api/state", &wrong).is_some());
@@ -2280,8 +2362,10 @@ mod lan_server_tests {
         with_server(true, WebAuthConfig::default(), "192.168.1.50", || {
             let cookie_only = request(&["Cookie: buildbook_access=correct-token"]);
             assert!(browser_access_error("POST", "/api/state", &cookie_only).is_some());
-            let with_header =
-                request(&["Cookie: buildbook_access=correct-token", "X-BuildBook-Request: 1"]);
+            let with_header = request(&[
+                "Cookie: buildbook_access=correct-token",
+                "X-BuildBook-Request: 1",
+            ]);
             assert!(browser_access_error("POST", "/api/state", &with_header).is_none());
         });
     }
@@ -2375,7 +2459,10 @@ mod lan_server_tests {
         legacy.password_algorithm = Some("sha256".to_string());
         legacy.password_hash = password_hash("hunter2", &legacy);
         let upgraded = rehashed_web_auth(&legacy, "hunter2");
-        assert_eq!(upgraded.password_algorithm.as_deref(), Some(PASSWORD_ALGORITHM));
+        assert_eq!(
+            upgraded.password_algorithm.as_deref(),
+            Some(PASSWORD_ALGORITHM)
+        );
         assert_ne!(upgraded.password_hash, legacy.password_hash);
         assert_ne!(upgraded.password_salt, legacy.password_salt);
         // The same password still logs in, and a wrong one still does not.
@@ -2409,5 +2496,107 @@ mod lan_server_tests {
         assert!(!secure_eq("abc", "abd"));
         assert!(!secure_eq("abc", "abcd"));
         assert!(!secure_eq("", "a"));
+    }
+
+    #[test]
+    fn file_api_serves_managed_and_host_linked_files_only() {
+        let dir = std::env::temp_dir().join(format!("buildbook-file-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let managed = dir.join("storage");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let inside = managed.join("photo.png");
+        let linked = elsewhere.join("linked.pdf");
+        let unlisted = elsewhere.join("private.txt");
+        let from_browser = elsewhere.join("from-browser.txt");
+        for file in [&inside, &linked, &unlisted, &from_browser] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let text = |path: &std::path::Path| path.to_string_lossy().to_string();
+        let remote_file = dir.join("buildbook-remote-paths.json");
+        let document = |paths: &[&std::path::Path]| {
+            serde_json::json!({
+                "projects": [{ "files": paths.iter().map(|path| serde_json::json!({ "path": text(path) })).collect::<Vec<_>>() }]
+            })
+            .to_string()
+        };
+        // The browser added one path; the host's own window linked the other.
+        remote_paths::record_network_write_in(
+            &remote_file,
+            &document(&[&linked]),
+            &document(&[&linked, &from_browser]),
+            std::slice::from_ref(&managed),
+        );
+        let referenced = Arc::new(
+            [&linked, &from_browser]
+                .iter()
+                .map(|path| remote_paths::normalize_path_text(&text(path)))
+                .collect::<HashSet<_>>(),
+        );
+        let roots = [managed.clone()];
+        let allowed =
+            |path: &str| file_path_allowed(path, &roots, || Some(referenced.clone()), &remote_file);
+
+        assert!(allowed(&text(&inside)));
+        assert!(allowed(&text(&linked)));
+        // In the workspace, but only because a browser put it there.
+        assert!(!allowed(&text(&from_browser)));
+        // On disk, but nothing in the workspace refers to it.
+        assert!(!allowed(&text(&unlisted)));
+        // Climbing out of managed storage does not count as inside it.
+        let climbing = format!("{}\\..\\elsewhere\\private.txt", text(&managed));
+        assert!(!allowed(&climbing));
+        // Missing files, network locations and empty paths.
+        assert!(!allowed(&text(&managed.join("missing.png"))));
+        assert!(!allowed("\\\\server\\share\\file.txt"));
+        assert!(!allowed(""));
+        // Without a readable workspace nothing outside storage is served.
+        assert!(!file_path_allowed(
+            &text(&linked),
+            &roots,
+            || None,
+            &remote_file
+        ));
+    }
+
+    #[test]
+    fn lan_address_prefers_the_home_network_over_a_vpn() {
+        let ip = |text: &str| text.parse::<std::net::Ipv4Addr>().unwrap();
+        // No VPN: the routed adapter is the LAN.
+        assert_eq!(
+            choose_lan_ip(Some(ip("192.168.1.70")), &[ip("192.168.1.70")]),
+            ip("192.168.1.70")
+        );
+        // VPN or mesh network holds the default route.
+        assert_eq!(
+            choose_lan_ip(
+                Some(ip("100.110.51.17")),
+                &[ip("100.110.51.17"), ip("192.168.1.70")]
+            ),
+            ip("192.168.1.70")
+        );
+        assert_eq!(
+            choose_lan_ip(Some(ip("10.8.0.2")), &[ip("10.8.0.2"), ip("192.168.1.70")]),
+            ip("192.168.1.70")
+        );
+        // A virtual adapter does not displace a real 10.x network.
+        assert_eq!(
+            choose_lan_ip(Some(ip("10.0.0.5")), &[ip("172.20.48.1"), ip("10.0.0.5")]),
+            ip("10.0.0.5")
+        );
+        // Equal rank keeps the routed one; nothing found falls back to it.
+        assert_eq!(
+            choose_lan_ip(Some(ip("192.168.1.70")), &[ip("192.168.56.1")]),
+            ip("192.168.1.70")
+        );
+        assert_eq!(
+            choose_lan_ip(Some(ip("192.168.1.70")), &[]),
+            ip("192.168.1.70")
+        );
+        assert_eq!(
+            choose_lan_ip(None, &[ip("169.254.3.4")]),
+            std::net::Ipv4Addr::LOCALHOST
+        );
     }
 }

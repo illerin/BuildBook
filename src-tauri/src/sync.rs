@@ -1,3 +1,7 @@
+//! Device settings, pairing, and host/client synchronization.
+
+use super::*;
+
 pub(crate) fn sync_config_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = app
         .path()
@@ -11,35 +15,35 @@ pub(crate) fn sync_config_path(app: &tauri::AppHandle) -> Result<std::path::Path
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
-struct SyncConfig {
-    mode: String,
-    device_id: String,
-    device_name: String,
-    host_url: String,
-    host_token: String,
-    client_auth_token: String,
-    host_revision: String,
-    pending_sync: bool,
-    last_connected_at: u64,
-    last_sync_attempt_at: u64,
-    last_sync_error: String,
-    pairing_code: String,
-    pairing_code_expires_at: u64,
-    pairing_failed_attempts: u32,
-    pairing_locked_until: u64,
-    paired_devices: Vec<PairedDevice>,
+pub(crate) struct SyncConfig {
+    pub(crate) mode: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) host_url: String,
+    pub(crate) host_token: String,
+    pub(crate) client_auth_token: String,
+    pub(crate) host_revision: String,
+    pub(crate) pending_sync: bool,
+    pub(crate) last_connected_at: u64,
+    pub(crate) last_sync_attempt_at: u64,
+    pub(crate) last_sync_error: String,
+    pub(crate) pairing_code: String,
+    pub(crate) pairing_code_expires_at: u64,
+    pub(crate) pairing_failed_attempts: u32,
+    pub(crate) pairing_locked_until: u64,
+    pub(crate) paired_devices: Vec<PairedDevice>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
-struct PairedDevice {
-    device_id: String,
-    device_name: String,
-    token_hash: String,
-    paired_at: u64,
-    last_seen_at: u64,
-    revoked: bool,
+pub(crate) struct PairedDevice {
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) token_hash: String,
+    pub(crate) paired_at: u64,
+    pub(crate) last_seen_at: u64,
+    pub(crate) revoked: bool,
 }
 
 impl Default for SyncConfig {
@@ -77,7 +81,7 @@ impl Default for SyncConfig {
     }
 }
 
-fn normalized_host_url(value: &str) -> Result<String, String> {
+pub(crate) fn normalized_host_url(value: &str) -> Result<String, String> {
     let mut url = value.trim().trim_end_matches('/').to_string();
     if url.is_empty() {
         return Err("Enter a BuildBook host address.".to_string());
@@ -90,16 +94,16 @@ fn normalized_host_url(value: &str) -> Result<String, String> {
     Ok(url)
 }
 
-static SYNC_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+pub(crate) static SYNC_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Hold while reading, changing, and saving the device settings on the host,
 /// where LAN worker threads and the desktop window change them concurrently.
 /// Not re-entrant: take it once, at the outermost read-modify-write.
-fn sync_config_lock() -> &'static Mutex<()> {
+pub(crate) fn sync_config_lock() -> &'static Mutex<()> {
     SYNC_CONFIG_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn load_sync_config(app: &tauri::AppHandle) -> Result<SyncConfig, String> {
+pub(crate) fn load_sync_config(app: &tauri::AppHandle) -> Result<SyncConfig, String> {
     let path = sync_config_path(app)?;
     if path.is_file() {
         let contents = std::fs::read_to_string(&path)
@@ -122,7 +126,7 @@ fn load_sync_config(app: &tauri::AppHandle) -> Result<SyncConfig, String> {
     Ok(config)
 }
 
-fn save_sync_config(app: &tauri::AppHandle, config: &SyncConfig) -> Result<(), String> {
+pub(crate) fn save_sync_config(app: &tauri::AppHandle, config: &SyncConfig) -> Result<(), String> {
     if !matches!(config.mode.as_str(), "local" | "host" | "client") {
         return Err("Invalid BuildBook operating mode.".to_string());
     }
@@ -147,203 +151,207 @@ fn save_sync_config(app: &tauri::AppHandle, config: &SyncConfig) -> Result<(), S
 }
 
 #[tauri::command]
-fn read_sync_config(app: tauri::AppHandle) -> Result<SyncConfig, String> {
+pub(crate) fn read_sync_config(app: tauri::AppHandle) -> Result<SyncConfig, String> {
     load_sync_config(&app)
 }
 
 #[tauri::command]
-fn write_sync_config(app: tauri::AppHandle, config: SyncConfig) -> Result<SyncConfig, String> {
+pub(crate) fn write_sync_config(
+    app: tauri::AppHandle,
+    config: SyncConfig,
+) -> Result<SyncConfig, String> {
     let _guard = sync_config_lock().lock().ok();
     save_sync_config(&app, &config)?;
     Ok(config)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct StoredFile {
-    name: String,
-    path: String,
-    size: u64,
+pub(crate) struct StoredFile {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) size: u64,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreparedEditFile {
-    name: String,
-    path: String,
-    size: u64,
-    base_hash: String,
-    pending: bool,
+pub(crate) struct PreparedEditFile {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) base_hash: String,
+    pub(crate) pending: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
-struct LanServerInfo {
-    running: bool,
-    url: String,
-    port: u16,
+pub(crate) struct LanServerInfo {
+    pub(crate) running: bool,
+    pub(crate) url: String,
+    pub(crate) port: u16,
 }
 
 #[derive(serde::Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct WebAuthConfig {
-    enabled: bool,
-    scope: String,
-    username: String,
-    password_salt: String,
-    password_hash: String,
-    password_algorithm: Option<String>,
-    password_iterations: Option<u32>,
-    session_secret: String,
-    remember_days: Option<u32>,
-    allowed_hosts: Option<String>,
+pub(crate) struct WebAuthConfig {
+    pub(crate) enabled: bool,
+    pub(crate) scope: String,
+    pub(crate) username: String,
+    pub(crate) password_salt: String,
+    pub(crate) password_hash: String,
+    pub(crate) password_algorithm: Option<String>,
+    pub(crate) password_iterations: Option<u32>,
+    pub(crate) session_secret: String,
+    pub(crate) remember_days: Option<u32>,
+    pub(crate) allowed_hosts: Option<String>,
 }
 
-struct LanServerHandle {
-    port: u16,
-    url: String,
-    token: String,
-    require_token: bool,
-    web_auth: WebAuthConfig,
-    browser_enabled: bool,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    discovery_thread: Option<JoinHandle<()>>,
+pub(crate) struct LanServerHandle {
+    pub(crate) port: u16,
+    pub(crate) url: String,
+    pub(crate) token: String,
+    pub(crate) require_token: bool,
+    pub(crate) web_auth: WebAuthConfig,
+    pub(crate) browser_enabled: bool,
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) thread: Option<JoinHandle<()>>,
+    pub(crate) discovery_thread: Option<JoinHandle<()>>,
 }
 
-static LAN_SERVER: OnceLock<Mutex<Option<LanServerHandle>>> = OnceLock::new();
-static FILE_CHECKOUTS: OnceLock<Mutex<HashMap<String, FileCheckoutLease>>> = OnceLock::new();
+pub(crate) static LAN_SERVER: OnceLock<Mutex<Option<LanServerHandle>>> = OnceLock::new();
+pub(crate) static FILE_CHECKOUTS: OnceLock<Mutex<HashMap<String, FileCheckoutLease>>> =
+    OnceLock::new();
 
-const HOST_SYNC_PROTOCOL: &str = "1.0";
-const DISCOVERY_REQUEST: &[u8] = b"BUILD_BOOK_DISCOVER_V1";
+pub(crate) const HOST_SYNC_PROTOCOL: &str = "1.0";
+pub(crate) const DISCOVERY_REQUEST: &[u8] = b"BUILD_BOOK_DISCOVER_V1";
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct BuildBookHostInfo {
-    product: String,
-    app_version: String,
-    protocol_version: String,
-    device_id: String,
-    device_name: String,
-    url: String,
-    hosting_enabled: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct SyncStateEnvelope {
-    revision: String,
-    contents: serde_json::Value,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncStateWriteRequest {
-    base_revision: String,
-    device_id: String,
-    contents: serde_json::Value,
-    force: Option<bool>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientSyncResult {
-    contents: String,
-    status: String,
-    revision: String,
-    pending: bool,
-    message: String,
+pub(crate) struct BuildBookHostInfo {
+    pub(crate) product: String,
+    pub(crate) app_version: String,
+    pub(crate) protocol_version: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) url: String,
+    pub(crate) hosting_enabled: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct FileCheckoutLease {
-    path: String,
-    device_id: String,
-    device_name: String,
-    expires_at: u64,
+pub(crate) struct SyncStateEnvelope {
+    pub(crate) revision: String,
+    pub(crate) contents: serde_json::Value,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FileCheckoutRequest {
-    action: String,
-    path: String,
-    device_id: String,
-    device_name: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FileCheckoutResult {
-    acquired: bool,
-    offline: bool,
-    lease: Option<FileCheckoutLease>,
-    message: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairDeviceRequest {
-    pairing_code: String,
-    device_id: String,
-    device_name: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairDeviceResponse {
-    host: BuildBookHostInfo,
-    device_token: String,
+pub(crate) struct SyncStateWriteRequest {
+    pub(crate) base_revision: String,
+    pub(crate) device_id: String,
+    pub(crate) contents: serde_json::Value,
+    pub(crate) force: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncStatusDashboard {
-    mode: String,
-    device_id: String,
-    device_name: String,
-    host_url: String,
-    host_revision: String,
-    pending_sync: bool,
-    last_connected_at: u64,
-    last_sync_error: String,
-    pairing_code_expires_at: u64,
-    pairing_locked_until: u64,
-    paired_devices: Vec<PairedDevice>,
-    active_checkouts: Vec<FileCheckoutLease>,
-    cache_file_count: u64,
-    cache_bytes: u64,
+pub(crate) struct ClientSyncResult {
+    pub(crate) contents: String,
+    pub(crate) status: String,
+    pub(crate) revision: String,
+    pub(crate) pending: bool,
+    pub(crate) message: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileCheckoutLease {
+    pub(crate) path: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) expires_at: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileCheckoutRequest {
+    pub(crate) action: String,
+    pub(crate) path: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileCheckoutResult {
+    pub(crate) acquired: bool,
+    pub(crate) offline: bool,
+    pub(crate) lease: Option<FileCheckoutLease>,
+    pub(crate) message: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairDeviceRequest {
+    pub(crate) pairing_code: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairDeviceResponse {
+    pub(crate) host: BuildBookHostInfo,
+    pub(crate) device_token: String,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncConflictItem {
-    path: String,
-    label: String,
-    local_changed: bool,
-    host_changed: bool,
-    local_preview: String,
-    host_preview: String,
+pub(crate) struct SyncStatusDashboard {
+    pub(crate) mode: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) host_url: String,
+    pub(crate) host_revision: String,
+    pub(crate) pending_sync: bool,
+    pub(crate) last_connected_at: u64,
+    pub(crate) last_sync_error: String,
+    pub(crate) pairing_code_expires_at: u64,
+    pub(crate) pairing_locked_until: u64,
+    pub(crate) paired_devices: Vec<PairedDevice>,
+    pub(crate) active_checkouts: Vec<FileCheckoutLease>,
+    pub(crate) cache_file_count: u64,
+    pub(crate) cache_bytes: u64,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncConflictSummary {
-    has_conflict: bool,
-    items: Vec<SyncConflictItem>,
+pub(crate) struct SyncConflictItem {
+    pub(crate) path: String,
+    pub(crate) label: String,
+    pub(crate) local_changed: bool,
+    pub(crate) host_changed: bool,
+    pub(crate) local_preview: String,
+    pub(crate) host_preview: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncConflictSummary {
+    pub(crate) has_conflict: bool,
+    pub(crate) items: Vec<SyncConflictItem>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncConflictSelection {
-    path: String,
-    choice: String,
+pub(crate) struct SyncConflictSelection {
+    pub(crate) path: String,
+    pub(crate) choice: String,
 }
 
-fn file_checkouts() -> &'static Mutex<HashMap<String, FileCheckoutLease>> {
+pub(crate) fn file_checkouts() -> &'static Mutex<HashMap<String, FileCheckoutLease>> {
     FILE_CHECKOUTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_file_checkouts() -> Vec<FileCheckoutLease> {
+pub(crate) fn active_file_checkouts() -> Vec<FileCheckoutLease> {
     let now = now_seconds();
     let Ok(mut leases) = file_checkouts().lock() else {
         return Vec::new();
@@ -353,7 +361,7 @@ fn active_file_checkouts() -> Vec<FileCheckoutLease> {
 }
 
 #[tauri::command]
-fn clear_sync_checkout(path: String) -> Result<Vec<FileCheckoutLease>, String> {
+pub(crate) fn clear_sync_checkout(path: String) -> Result<Vec<FileCheckoutLease>, String> {
     let key = path.trim().to_ascii_lowercase();
     if key.is_empty() {
         return Err("A checkout path is required.".to_string());
@@ -366,7 +374,9 @@ fn clear_sync_checkout(path: String) -> Result<Vec<FileCheckoutLease>, String> {
     Ok(active_file_checkouts())
 }
 
-fn apply_file_checkout(request: FileCheckoutRequest) -> Result<FileCheckoutResult, String> {
+pub(crate) fn apply_file_checkout(
+    request: FileCheckoutRequest,
+) -> Result<FileCheckoutResult, String> {
     let now = now_seconds();
     let mut leases = file_checkouts()
         .lock()
@@ -415,7 +425,7 @@ fn apply_file_checkout(request: FileCheckoutRequest) -> Result<FileCheckoutResul
     })
 }
 
-fn state_revision(contents: &str) -> Result<String, String> {
+pub(crate) fn state_revision(contents: &str) -> Result<String, String> {
     let value = serde_json::from_str::<serde_json::Value>(contents)
         .map_err(|error| format!("App state is not valid JSON: {error}"))?;
     let canonical = serde_json::to_vec(&value)
@@ -423,7 +433,7 @@ fn state_revision(contents: &str) -> Result<String, String> {
     Ok(sha256_hex(&String::from_utf8_lossy(&canonical)))
 }
 
-fn sha256_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
@@ -436,7 +446,7 @@ extern "system" {
     fn rtl_gen_random(buffer: *mut std::ffi::c_void, length: u32) -> u8;
 }
 
-fn secure_random_bytes(length: usize) -> Vec<u8> {
+pub(crate) fn secure_random_bytes(length: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; length];
     #[cfg(target_os = "windows")]
     unsafe {
@@ -459,13 +469,13 @@ fn secure_random_bytes(length: usize) -> Vec<u8> {
         .collect()
 }
 
-fn generated_secret(label: &str) -> String {
+pub(crate) fn generated_secret(label: &str) -> String {
     let mut bytes = secure_random_bytes(32);
     bytes.extend_from_slice(label.as_bytes());
     sha256_bytes(&bytes)
 }
 
-fn client_auth_header(config: &SyncConfig) -> String {
+pub(crate) fn client_auth_header(config: &SyncConfig) -> String {
     if config.client_auth_token.trim().is_empty() {
         config.host_token.trim().to_string()
     } else {
@@ -473,7 +483,7 @@ fn client_auth_header(config: &SyncConfig) -> String {
     }
 }
 
-fn auth_header_name(config: &SyncConfig) -> &'static str {
+pub(crate) fn auth_header_name(config: &SyncConfig) -> &'static str {
     if config.client_auth_token.trim().is_empty() {
         "X-BuildBook-Token"
     } else {
@@ -481,7 +491,7 @@ fn auth_header_name(config: &SyncConfig) -> &'static str {
     }
 }
 
-fn append_sync_device_query(endpoint: &mut reqwest::Url, config: &SyncConfig) {
+pub(crate) fn append_sync_device_query(endpoint: &mut reqwest::Url, config: &SyncConfig) {
     if !config.client_auth_token.trim().is_empty() {
         endpoint
             .query_pairs_mut()
@@ -489,7 +499,7 @@ fn append_sync_device_query(endpoint: &mut reqwest::Url, config: &SyncConfig) {
     }
 }
 
-fn sync_endpoint(config: &SyncConfig, path: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn sync_endpoint(config: &SyncConfig, path: &str) -> Result<reqwest::Url, String> {
     let host_url = normalized_host_url(&config.host_url)?;
     let mut endpoint = reqwest::Url::parse(&format!("{host_url}{path}"))
         .map_err(|error| format!("Could not create host sync address: {error}"))?;
@@ -507,17 +517,21 @@ pub(crate) fn sync_conflict_path(app: &tauri::AppHandle) -> Result<std::path::Pa
     Ok(path.with_file_name("buildbook-sync-conflict.json"))
 }
 
-fn write_sync_snapshot(path: std::path::PathBuf, contents: &str) -> Result<(), String> {
+pub(crate) fn write_sync_snapshot(path: std::path::PathBuf, contents: &str) -> Result<(), String> {
     validate_state_contents(contents)?;
     std::fs::write(path, contents)
         .map_err(|error| format!("Could not write sync snapshot: {error}"))
 }
 
-fn read_local_state_or_default(app: &tauri::AppHandle) -> Result<String, String> {
+pub(crate) fn read_local_state_or_default(app: &tauri::AppHandle) -> Result<String, String> {
     read_app_state(app.clone()).map(|contents| contents.unwrap_or_else(|| "{}".to_string()))
 }
 
-fn compact_host_error(status: reqwest::StatusCode, body: String, context: &str) -> String {
+pub(crate) fn compact_host_error(
+    status: reqwest::StatusCode,
+    body: String,
+    context: &str,
+) -> String {
     let mut text = String::new();
     let mut in_tag = false;
     for character in body.chars() {
@@ -547,7 +561,7 @@ fn compact_host_error(status: reqwest::StatusCode, body: String, context: &str) 
     }
 }
 
-fn host_sync_get(config: &SyncConfig) -> Result<SyncStateEnvelope, String> {
+pub(crate) fn host_sync_get(config: &SyncConfig) -> Result<SyncStateEnvelope, String> {
     let endpoint = sync_endpoint(config, "/api/sync/state")?;
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(1200))
@@ -574,7 +588,7 @@ fn host_sync_get(config: &SyncConfig) -> Result<SyncStateEnvelope, String> {
         .map_err(|error| format!("Host sync response was invalid: {error}"))
 }
 
-fn host_sync_revision(config: &SyncConfig) -> Result<String, String> {
+pub(crate) fn host_sync_revision(config: &SyncConfig) -> Result<String, String> {
     let endpoint = sync_endpoint(config, "/api/sync/revision")?;
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(1200))
@@ -601,12 +615,12 @@ fn host_sync_revision(config: &SyncConfig) -> Result<String, String> {
         .map_err(|error| format!("Could not read host revision: {error}"))
 }
 
-enum HostSyncWrite {
+pub(crate) enum HostSyncWrite {
     Saved(SyncStateEnvelope),
     Conflict(SyncStateEnvelope),
 }
 
-fn host_sync_write(
+pub(crate) fn host_sync_write(
     config: &SyncConfig,
     contents: &str,
     force: bool,
@@ -653,7 +667,7 @@ fn host_sync_write(
         .map_err(|error| format!("Host save response was invalid: {error}"))
 }
 
-fn mark_sync_success(
+pub(crate) fn mark_sync_success(
     app: &tauri::AppHandle,
     config: &mut SyncConfig,
     revision: String,
@@ -673,7 +687,7 @@ fn mark_sync_success(
     Ok(())
 }
 
-fn mark_sync_conflict(
+pub(crate) fn mark_sync_conflict(
     app: &tauri::AppHandle,
     config: &mut SyncConfig,
     envelope: &SyncStateEnvelope,
@@ -687,13 +701,13 @@ fn mark_sync_conflict(
     write_sync_snapshot(sync_conflict_path(app)?, &contents)
 }
 
-fn host_retry_on_cooldown(config: &SyncConfig) -> bool {
+pub(crate) fn host_retry_on_cooldown(config: &SyncConfig) -> bool {
     config.pending_sync
         && !config.last_sync_error.trim().is_empty()
         && now_seconds().saturating_sub(config.last_sync_attempt_at) < HOST_RETRY_COOLDOWN_SECONDS
 }
 
-fn merge_sync_values(
+pub(crate) fn merge_sync_values(
     base: &serde_json::Value,
     local: &serde_json::Value,
     host: &serde_json::Value,
@@ -814,7 +828,7 @@ fn merge_sync_values(
     }
 }
 
-fn value_name(value: &serde_json::Value, fallback: &str) -> String {
+pub(crate) fn value_name(value: &serde_json::Value, fallback: &str) -> String {
     value
         .get("name")
         .and_then(|name| name.as_str())
@@ -823,7 +837,7 @@ fn value_name(value: &serde_json::Value, fallback: &str) -> String {
         .to_string()
 }
 
-fn conflict_preview(value: &serde_json::Value) -> String {
+pub(crate) fn conflict_preview(value: &serde_json::Value) -> String {
     if value.is_null() {
         return "Deleted or missing".to_string();
     }
@@ -900,7 +914,7 @@ fn conflict_preview(value: &serde_json::Value) -> String {
     }
 }
 
-fn summarize_array_conflicts(
+pub(crate) fn summarize_array_conflicts(
     items: &mut Vec<SyncConflictItem>,
     label: &str,
     path: &str,
@@ -956,7 +970,7 @@ fn summarize_array_conflicts(
     }
 }
 
-fn sync_conflict_items_for_values(
+pub(crate) fn sync_conflict_items_for_values(
     base: &serde_json::Value,
     local: &serde_json::Value,
     host: &serde_json::Value,
@@ -1000,7 +1014,7 @@ fn sync_conflict_items_for_values(
 }
 
 #[tauri::command]
-fn sync_conflict_summary(app: tauri::AppHandle) -> Result<SyncConflictSummary, String> {
+pub(crate) fn sync_conflict_summary(app: tauri::AppHandle) -> Result<SyncConflictSummary, String> {
     let conflict_path = sync_conflict_path(&app)?;
     if !conflict_path.is_file() {
         return Ok(SyncConflictSummary {
@@ -1026,12 +1040,12 @@ fn sync_conflict_summary(app: tauri::AppHandle) -> Result<SyncConflictSummary, S
     })
 }
 
-fn path_array_target(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn path_array_target(path: &str) -> Option<(&str, &str)> {
     let (array_name, id) = path.split_once('[')?;
     Some((array_name, id.trim_end_matches(']')))
 }
 
-fn value_at_conflict_path(root: &serde_json::Value, path: &str) -> serde_json::Value {
+pub(crate) fn value_at_conflict_path(root: &serde_json::Value, path: &str) -> serde_json::Value {
     if let Some((array_name, id)) = path_array_target(path) {
         return root
             .get(array_name)
@@ -1049,7 +1063,11 @@ fn value_at_conflict_path(root: &serde_json::Value, path: &str) -> serde_json::V
     root.get(path).cloned().unwrap_or(serde_json::Value::Null)
 }
 
-fn apply_conflict_value(target: &mut serde_json::Value, path: &str, value: serde_json::Value) {
+pub(crate) fn apply_conflict_value(
+    target: &mut serde_json::Value,
+    path: &str,
+    value: serde_json::Value,
+) {
     if let Some((array_name, id)) = path_array_target(path) {
         let Some(object) = target.as_object_mut() else {
             return;
@@ -1088,7 +1106,7 @@ fn apply_conflict_value(target: &mut serde_json::Value, path: &str, value: serde
     }
 }
 
-fn save_non_conflicting_sync_changes(
+pub(crate) fn save_non_conflicting_sync_changes(
     app: &tauri::AppHandle,
     config: &mut SyncConfig,
     local_contents: &str,
@@ -1149,7 +1167,7 @@ fn save_non_conflicting_sync_changes(
 }
 
 #[tauri::command]
-fn resolve_sync_conflict_selections(
+pub(crate) fn resolve_sync_conflict_selections(
     app: tauri::AppHandle,
     selections: Vec<SyncConflictSelection>,
 ) -> Result<ClientSyncResult, String> {
@@ -1208,7 +1226,7 @@ fn resolve_sync_conflict_selections(
 }
 
 #[tauri::command]
-fn sync_client_load(app: tauri::AppHandle) -> Result<ClientSyncResult, String> {
+pub(crate) fn sync_client_load(app: tauri::AppHandle) -> Result<ClientSyncResult, String> {
     let mut config = load_sync_config(&app)?;
     let local = read_local_state_or_default(&app)?;
     if config.mode != "client" {
@@ -1329,7 +1347,10 @@ fn sync_client_load(app: tauri::AppHandle) -> Result<ClientSyncResult, String> {
 }
 
 #[tauri::command]
-fn sync_client_save(app: tauri::AppHandle, contents: String) -> Result<ClientSyncResult, String> {
+pub(crate) fn sync_client_save(
+    app: tauri::AppHandle,
+    contents: String,
+) -> Result<ClientSyncResult, String> {
     validate_state_contents(&contents)?;
     {
         let _guard = state_write_lock()
@@ -1402,7 +1423,7 @@ fn sync_client_save(app: tauri::AppHandle, contents: String) -> Result<ClientSyn
 }
 
 #[tauri::command]
-fn resolve_sync_conflict(
+pub(crate) fn resolve_sync_conflict(
     app: tauri::AppHandle,
     choice: String,
 ) -> Result<ClientSyncResult, String> {
@@ -1504,7 +1525,7 @@ fn resolve_sync_conflict(
     Err("Choose host, local, or combined conflict resolution.".to_string())
 }
 
-fn host_file_bytes(config: &SyncConfig, path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn host_file_bytes(config: &SyncConfig, path: &str) -> Result<Vec<u8>, String> {
     let host_url = normalized_host_url(&config.host_url)?;
     let mut endpoint = reqwest::Url::parse(&format!("{host_url}/api/files"))
         .map_err(|error| format!("Could not create host file address: {error}"))?;
@@ -1532,7 +1553,10 @@ fn host_file_bytes(config: &SyncConfig, path: &str) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("Could not read host file: {error}"))
 }
 
-fn host_file_cache_path(app: &tauri::AppHandle, path: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn host_file_cache_path(
+    app: &tauri::AppHandle,
+    path: &str,
+) -> Result<std::path::PathBuf, String> {
     let app_dir = app
         .path()
         .app_data_dir()
@@ -1548,7 +1572,11 @@ fn host_file_cache_path(app: &tauri::AppHandle, path: &str) -> Result<std::path:
         .join(safe_file_name(file_name)))
 }
 
-fn cache_host_file_bytes(app: &tauri::AppHandle, path: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn cache_host_file_bytes(
+    app: &tauri::AppHandle,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
     let target = host_file_cache_path(app, path)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
@@ -1557,12 +1585,12 @@ fn cache_host_file_bytes(app: &tauri::AppHandle, path: &str, bytes: &[u8]) -> Re
     std::fs::write(target, bytes).map_err(|error| format!("Could not cache host file: {error}"))
 }
 
-fn read_cached_host_file(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_cached_host_file(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
     let target = host_file_cache_path(app, path)?;
     std::fs::read(target).map_err(|error| format!("No cached host file is available: {error}"))
 }
 
-fn folder_size(path: &std::path::Path) -> (u64, u64) {
+pub(crate) fn folder_size(path: &std::path::Path) -> (u64, u64) {
     let Ok(entries) = std::fs::read_dir(path) else {
         return (0, 0);
     };
@@ -1582,20 +1610,20 @@ fn folder_size(path: &std::path::Path) -> (u64, u64) {
     (file_count, bytes)
 }
 
-fn sync_cache_stats(app: &tauri::AppHandle) -> (u64, u64) {
+pub(crate) fn sync_cache_stats(app: &tauri::AppHandle) -> (u64, u64) {
     let Ok(app_dir) = app.path().app_data_dir() else {
         return (0, 0);
     };
     folder_size(&app_dir.join("sync-cache"))
 }
 
-fn host_file_endpoint(config: &SyncConfig) -> Result<reqwest::Url, String> {
+pub(crate) fn host_file_endpoint(config: &SyncConfig) -> Result<reqwest::Url, String> {
     let host_url = normalized_host_url(&config.host_url)?;
     reqwest::Url::parse(&format!("{host_url}/api/files"))
         .map_err(|error| format!("Could not create host file address: {error}"))
 }
 
-fn append_host_file_auth(endpoint: &mut reqwest::Url, config: &SyncConfig) {
+pub(crate) fn append_host_file_auth(endpoint: &mut reqwest::Url, config: &SyncConfig) {
     let mut query = endpoint.query_pairs_mut();
     if !config.host_token.trim().is_empty() {
         query.append_pair("access", config.host_token.trim());
@@ -1607,7 +1635,7 @@ fn append_host_file_auth(endpoint: &mut reqwest::Url, config: &SyncConfig) {
     }
 }
 
-fn host_request_client() -> Result<reqwest::blocking::Client, String> {
+pub(crate) fn host_request_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(1200))
         .timeout(std::time::Duration::from_secs(45))
@@ -1615,7 +1643,9 @@ fn host_request_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|error| format!("Could not prepare host file connection: {error}"))
 }
 
-fn parse_host_stored_file(response: reqwest::blocking::Response) -> Result<StoredFile, String> {
+pub(crate) fn parse_host_stored_file(
+    response: reqwest::blocking::Response,
+) -> Result<StoredFile, String> {
     let status = response.status();
     if !status.is_success() {
         let message = response.text().unwrap_or_default();
@@ -1627,7 +1657,10 @@ fn parse_host_stored_file(response: reqwest::blocking::Response) -> Result<Store
 }
 
 #[tauri::command]
-fn sync_read_cached_host_file(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, String> {
+pub(crate) fn sync_read_cached_host_file(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<u8>, String> {
     let config = load_sync_config(&app)?;
     if config.mode != "client" {
         return Err("This computer is not configured as a BuildBook client.".to_string());
@@ -1636,7 +1669,7 @@ fn sync_read_cached_host_file(app: tauri::AppHandle, path: String) -> Result<Vec
 }
 
 #[tauri::command]
-fn sync_read_host_file(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, String> {
+pub(crate) fn sync_read_host_file(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, String> {
     let config = load_sync_config(&app)?;
     if config.mode != "client" {
         return Err("This computer is not configured as a BuildBook client.".to_string());
@@ -1652,7 +1685,7 @@ fn sync_read_host_file(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, S
 }
 
 #[tauri::command]
-fn sync_open_host_file(
+pub(crate) fn sync_open_host_file(
     app: tauri::AppHandle,
     path: String,
     name: String,
@@ -1688,7 +1721,7 @@ fn sync_open_host_file(
 }
 
 #[tauri::command]
-fn sync_prepare_host_edit_file(
+pub(crate) fn sync_prepare_host_edit_file(
     app: tauri::AppHandle,
     path: String,
     name: String,
@@ -1774,7 +1807,7 @@ fn sync_prepare_host_edit_file(
 }
 
 #[tauri::command]
-fn sync_save_host_file(
+pub(crate) fn sync_save_host_file(
     app: tauri::AppHandle,
     name: String,
     library: String,
@@ -1801,7 +1834,7 @@ fn sync_save_host_file(
 }
 
 #[tauri::command]
-fn sync_overwrite_host_file(
+pub(crate) fn sync_overwrite_host_file(
     app: tauri::AppHandle,
     path: String,
     bytes: Vec<u8>,
@@ -1824,7 +1857,7 @@ fn sync_overwrite_host_file(
 }
 
 #[tauri::command]
-fn sync_download_url_to_host(
+pub(crate) fn sync_download_url_to_host(
     app: tauri::AppHandle,
     url: String,
     library: String,
@@ -1855,7 +1888,7 @@ fn sync_download_url_to_host(
 }
 
 #[tauri::command]
-fn sync_delete_host_files(
+pub(crate) fn sync_delete_host_files(
     app: tauri::AppHandle,
     paths: Vec<String>,
 ) -> Result<DeleteManagedFilesResult, String> {
@@ -1883,7 +1916,7 @@ fn sync_delete_host_files(
 }
 
 #[tauri::command]
-fn sync_file_checkout(
+pub(crate) fn sync_file_checkout(
     app: tauri::AppHandle,
     path: String,
     action: String,
@@ -1929,7 +1962,7 @@ fn sync_file_checkout(
         .map_err(|error| format!("Could not read the host checkout response: {error}"))
 }
 
-fn host_info(app: &tauri::AppHandle, url: String) -> BuildBookHostInfo {
+pub(crate) fn host_info(app: &tauri::AppHandle, url: String) -> BuildBookHostInfo {
     let config = load_sync_config(app).unwrap_or_default();
     BuildBookHostInfo {
         product: "BuildBook".to_string(),
@@ -1943,7 +1976,10 @@ fn host_info(app: &tauri::AppHandle, url: String) -> BuildBookHostInfo {
 }
 
 #[tauri::command]
-fn probe_buildbook_host(url: String, token: String) -> Result<BuildBookHostInfo, String> {
+pub(crate) fn probe_buildbook_host(
+    url: String,
+    token: String,
+) -> Result<BuildBookHostInfo, String> {
     let host_url = normalized_host_url(&url)?;
     let endpoint = format!("{host_url}/api/host-info");
     let client = reqwest::blocking::Client::builder()
@@ -1971,7 +2007,7 @@ fn probe_buildbook_host(url: String, token: String) -> Result<BuildBookHostInfo,
 }
 
 #[tauri::command]
-fn generate_sync_pairing_code(app: tauri::AppHandle) -> Result<SyncConfig, String> {
+pub(crate) fn generate_sync_pairing_code(app: tauri::AppHandle) -> Result<SyncConfig, String> {
     let _guard = sync_config_lock().lock().ok();
     let mut config = load_sync_config(&app)?;
     if config.mode != "host" {
@@ -1990,7 +2026,10 @@ fn generate_sync_pairing_code(app: tauri::AppHandle) -> Result<SyncConfig, Strin
 }
 
 #[tauri::command]
-fn revoke_paired_device(app: tauri::AppHandle, device_id: String) -> Result<SyncConfig, String> {
+pub(crate) fn revoke_paired_device(
+    app: tauri::AppHandle,
+    device_id: String,
+) -> Result<SyncConfig, String> {
     let _guard = sync_config_lock().lock().ok();
     let mut config = load_sync_config(&app)?;
     for device in &mut config.paired_devices {
@@ -2003,7 +2042,7 @@ fn revoke_paired_device(app: tauri::AppHandle, device_id: String) -> Result<Sync
 }
 
 #[tauri::command]
-fn sync_status_dashboard(app: tauri::AppHandle) -> Result<SyncStatusDashboard, String> {
+pub(crate) fn sync_status_dashboard(app: tauri::AppHandle) -> Result<SyncStatusDashboard, String> {
     let config = load_sync_config(&app)?;
     let (cache_file_count, cache_bytes) = sync_cache_stats(&app);
     Ok(SyncStatusDashboard {
@@ -2025,7 +2064,7 @@ fn sync_status_dashboard(app: tauri::AppHandle) -> Result<SyncStatusDashboard, S
 }
 
 #[tauri::command]
-fn pair_buildbook_host(
+pub(crate) fn pair_buildbook_host(
     app: tauri::AppHandle,
     url: String,
     pairing_code: String,
@@ -2059,7 +2098,10 @@ fn pair_buildbook_host(
     Ok(paired)
 }
 
-fn tcp_discover_host(address: std::net::SocketAddr, port: u16) -> Option<BuildBookHostInfo> {
+pub(crate) fn tcp_discover_host(
+    address: std::net::SocketAddr,
+    port: u16,
+) -> Option<BuildBookHostInfo> {
     let mut stream =
         TcpStream::connect_timeout(&address, std::time::Duration::from_millis(180)).ok()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(350)));
@@ -2083,7 +2125,7 @@ fn tcp_discover_host(address: std::net::SocketAddr, port: u16) -> Option<BuildBo
     (info.product == "BuildBook" && info.hosting_enabled).then_some(info)
 }
 
-fn scan_local_subnet_for_hosts(port: u16) -> Vec<BuildBookHostInfo> {
+pub(crate) fn scan_local_subnet_for_hosts(port: u16) -> Vec<BuildBookHostInfo> {
     let local_ip = local_lan_ip().parse::<std::net::Ipv4Addr>().ok();
     let Some(local_ip) = local_ip else {
         return Vec::new();
@@ -2129,7 +2171,7 @@ fn scan_local_subnet_for_hosts(port: u16) -> Vec<BuildBookHostInfo> {
 }
 
 #[tauri::command]
-fn discover_buildbook_hosts(
+pub(crate) fn discover_buildbook_hosts(
     app: tauri::AppHandle,
     port: u16,
 ) -> Result<Vec<BuildBookHostInfo>, String> {

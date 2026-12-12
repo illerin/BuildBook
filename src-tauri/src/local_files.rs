@@ -1,4 +1,8 @@
-fn safe_library_path(library: &str) -> std::path::PathBuf {
+//! Commands that open, read, and copy files on this computer.
+
+use super::*;
+
+pub(crate) fn safe_library_path(library: &str) -> std::path::PathBuf {
     library
         .split(['/', '\\'])
         .map(safe_file_name)
@@ -6,7 +10,7 @@ fn safe_library_path(library: &str) -> std::path::PathBuf {
         .fold(std::path::PathBuf::new(), |path, part| path.join(part))
 }
 
-fn file_stem(name: &str) -> String {
+pub(crate) fn file_stem(name: &str) -> String {
     std::path::Path::new(name)
         .file_stem()
         .and_then(|value| value.to_str())
@@ -15,7 +19,7 @@ fn file_stem(name: &str) -> String {
         .unwrap_or_else(|| "sketch".to_string())
 }
 
-fn upload_target_path(
+pub(crate) fn upload_target_path(
     target_dir: &std::path::Path,
     original_name: &str,
 ) -> Result<std::path::PathBuf, String> {
@@ -51,7 +55,7 @@ fn upload_target_path(
     Ok(target_dir.join(format!("{timestamp}-{safe_name}")))
 }
 
-fn editable_target_path(
+pub(crate) fn editable_target_path(
     target_dir: &std::path::Path,
     original_name: &str,
 ) -> Result<std::path::PathBuf, String> {
@@ -71,7 +75,7 @@ fn editable_target_path(
 }
 
 #[tauri::command]
-fn attach_local_file(
+pub(crate) fn attach_local_file(
     app: tauri::AppHandle,
     source_path: String,
     library: String,
@@ -111,7 +115,7 @@ fn attach_local_file(
 }
 
 #[tauri::command]
-fn save_uploaded_file(
+pub(crate) fn save_uploaded_file(
     app: tauri::AppHandle,
     name: String,
     library: String,
@@ -137,7 +141,7 @@ fn save_uploaded_file(
 }
 
 #[tauri::command]
-fn overwrite_file_bytes(
+pub(crate) fn overwrite_file_bytes(
     app: tauri::AppHandle,
     path: String,
     bytes: Vec<u8>,
@@ -166,7 +170,7 @@ fn overwrite_file_bytes(
 }
 
 #[tauri::command]
-fn prepare_edit_file(
+pub(crate) fn prepare_edit_file(
     app: tauri::AppHandle,
     path: String,
     name: String,
@@ -200,7 +204,7 @@ fn prepare_edit_file(
 }
 
 #[tauri::command]
-fn download_url_to_file(
+pub(crate) fn download_url_to_file(
     app: tauri::AppHandle,
     url: String,
     library: String,
@@ -241,10 +245,16 @@ fn download_url_to_file(
         return Err("Redirecting product links are not supported for security reasons. Use the final public file URL instead.".to_string());
     }
     if !response.status().is_success() {
-        return Err(format!("Could not download remote file: {}", response.status()));
+        return Err(format!(
+            "Could not download remote file: {}",
+            response.status()
+        ));
     }
     const MAX_REMOTE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
-    if response.content_length().is_some_and(|length| length > MAX_REMOTE_DOWNLOAD_BYTES) {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_REMOTE_DOWNLOAD_BYTES)
+    {
         return Err("The remote file is larger than the 64 MB download limit.".to_string());
     }
     let mut output = std::fs::File::create(&target)
@@ -287,13 +297,13 @@ fn download_url_to_file(
 }
 
 #[tauri::command]
-fn read_file_bytes(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file_bytes(app: tauri::AppHandle, path: String) -> Result<Vec<u8>, String> {
     let target = readable_user_file_path(&app, &path)?;
     std::fs::read(target).map_err(|error| format!("Could not read file: {error}"))
 }
 
 #[tauri::command]
-fn pick_file_path() -> Result<String, String> {
+pub(crate) fn pick_file_path() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -326,7 +336,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 #[tauri::command]
-fn pick_folder_path() -> Result<String, String> {
+pub(crate) fn pick_folder_path() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -358,7 +368,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 #[tauri::command]
-fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+pub(crate) fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     if file_access::path_is_executable_type(&path) && remote_paths::is_remote(&app, &path) {
         return Err("This link to a program was added from another device, so BuildBook will not run it. Link the file again on this computer if you trust it.".to_string());
     }
@@ -367,7 +377,7 @@ fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_file_with_program(
+pub(crate) fn open_file_with_program(
     app: tauri::AppHandle,
     program_path: String,
     file_path: String,
