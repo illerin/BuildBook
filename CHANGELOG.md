@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0-test.19 - 2026-12-12
+
+Changes since test-v0.4.0-test.18.
+
+### Changes
+
+- No code changes since the previous release.
+
 ## 0.4.0-test.18 - 2026-12-12
 
 Changes since test-v0.4.0-test.17.

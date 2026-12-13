@@ -1,9 +1,8 @@
-# BuildBook 0.4.0-test.18 Test Release
+# BuildBook 0.4.0-test.19 Test Release
 
-Changes since test-v0.4.0-test.17.
+Changes since test-v0.4.0-test.18.
 
 ## Changes
 
-- Harden host secrets and split feature modules
-- Keep host access secrets out of workspace
+- No code changes since the previous release.
 

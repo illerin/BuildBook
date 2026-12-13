@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.4.0-test.18';
+export const APP_VERSION = '0.4.0-test.19';
 
 export const STATUSES = ['active', 'paused', 'waiting', 'completed', 'archived'];
 
